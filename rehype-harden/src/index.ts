@@ -95,6 +95,26 @@ function parseUrl(url: unknown, defaultOrigin: string): URL | null {
   }
 }
 
+/**
+ * Whether `url` is a document-relative reference such as `docs/a.md`,
+ * `./a.md`, `../a.md`, `a.md#h` or `?q=1`: it does not start with `/`, has no
+ * `:` in its first segment (so no scheme, as in RFC 3986), and resolves to the
+ * page's own origin whatever that page is. The last check rules out
+ * network-path references such as `\\host` or ` //host`.
+ */
+function isDocumentRelativeUrl(url: string): boolean {
+  if (url.startsWith("/") || url.split(/[/?#]/, 1)[0].includes(":")) {
+    return false;
+  }
+  return ["http://a.invalid/x/", "http://b.invalid/x/"].every((base) => {
+    try {
+      return new URL(url, base).origin === new URL(base).origin;
+    } catch {
+      return false;
+    }
+  });
+}
+
 function isPathRelativeUrl(url: unknown): boolean {
   if (typeof url !== "string") return false;
   return url.startsWith("/") || url.startsWith("./") || url.startsWith("../");
@@ -190,6 +210,18 @@ function transformUrl(
     }
     // If we get here, the blob URL is malformed
     return null;
+  }
+
+  // Without a defaultOrigin there is no base to resolve a document-relative
+  // URL against, so the wildcard keeps it as written and the browser resolves
+  // it against the current page.
+  if (
+    !defaultOrigin &&
+    allowedPrefixes.includes("*") &&
+    typeof url === "string" &&
+    isDocumentRelativeUrl(url)
+  ) {
+    return url;
   }
 
   const parsedUrl = parseUrl(url, defaultOrigin);
