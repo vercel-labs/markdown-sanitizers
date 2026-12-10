@@ -78,6 +78,33 @@ function isPathRelativeUrl(url: unknown): boolean {
 }
 
 /**
+ * Whether `url` is a document-relative reference such as `docs/a.md`,
+ * `./a.md`, `../a.md`, `a.md#h` or `?q=1` that is safe to emit as written:
+ * it does not start with `/` or `#` (fragment-only URLs are handled on their
+ * own), has no `:` in its first segment (so no scheme, as in RFC 3986), has
+ * no whitespace, quote, backslash or angle bracket (which a sink such as a
+ * meta refresh or the URL parser would read differently), and resolves to
+ * the page's own origin whatever that page is.
+ */
+function isDocumentRelativeUrl(url: string): boolean {
+  if (
+    url.startsWith("/") ||
+    url.startsWith("#") ||
+    /[\s"'`\\<>]/.test(url) ||
+    url.split(/[/?#]/, 1)[0].includes(":")
+  ) {
+    return false;
+  }
+  return ["http://a.invalid/x/", "http://b.invalid/x/"].every((base) => {
+    try {
+      return new URL(url, base).origin === new URL(base).origin;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Serializes a parsed URL as a path-relative reference (path + query + hash).
  *
  * After normalization (dot segments such as `/./`, `/a/../`, `/%2e/` are
@@ -380,7 +407,17 @@ export function transformUrl(
     return null;
   }
 
-  const parsedUrl = parseUrl(url, defaultOrigin);
+  // Without a defaultOrigin there is no base to resolve a document-relative
+  // URL against, so the wildcard keeps it as written (after the checks below)
+  // and the browser resolves it against the current page.
+  const keepAsWritten =
+    !defaultOrigin &&
+    allowedPrefixes.includes("*") &&
+    isDocumentRelativeUrl(trimmed);
+
+  const parsedUrl = keepAsWritten
+    ? new URL(trimmed, "http://example.com")
+    : parseUrl(url, defaultOrigin);
   if (!parsedUrl) return null;
 
   // Handle data: URLs - only allowed for validated image data URLs when enabled
@@ -436,6 +473,10 @@ export function transformUrl(
   // Reject percent-encoded path-separator dot-dot traversal
   if (ENCODED_TRAVERSAL_RE.test(parsedUrl.pathname)) {
     return null;
+  }
+
+  if (keepAsWritten) {
+    return trimmed;
   }
 
   // If the input is path relative, we output a path relative URL as well,

@@ -514,6 +514,17 @@ export function parseOracleUrl(url: string, defaultOrigin: string): URL | null {
         return null;
       }
     }
+    // Document-relative references (`docs/a.md`, `?q=1`) are kept as written
+    // without defaultOrigin; they must stay on the page's own origin and hold
+    // nothing a sink could read differently.
+    if (!url.startsWith("#") && !/^[^/?#]*:/.test(url) && !/[\s"'`\\<>]/.test(url)) {
+      try {
+        const parsed = new URL(url, "http://example.com/dir/");
+        return parsed.origin === "http://example.com" ? parsed : null;
+      } catch {
+        return null;
+      }
+    }
     return null;
   }
 }

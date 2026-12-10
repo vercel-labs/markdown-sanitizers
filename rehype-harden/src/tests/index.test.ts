@@ -996,23 +996,155 @@ describe("Wildcard prefix support", () => {
     expect(img).not.toBeNull();
     expect(img!.properties.src).toBe("/images/logo.png");
 
-    // Test with ./ relative paths - URL API normalizes ./page to /page
+    // Test with ./ relative paths - kept relative to the current page
     const tree3 = await processMarkdown("[Relative Link](./page)", {
       allowedLinkPrefixes: ["*"],
     });
 
     const link3 = findElement(tree3, "a");
     expect(link3).not.toBeNull();
-    expect(link3!.properties.href).toBe("/page");
+    expect(link3!.properties.href).toBe("./page");
 
-    // Test with ../ relative paths - URL API normalizes ../parent to /parent
+    // Test with ../ relative paths - kept relative to the current page
     const tree4 = await processMarkdown("[Parent Link](../parent)", {
       allowedLinkPrefixes: ["*"],
     });
 
     const link4 = findElement(tree4, "a");
     expect(link4).not.toBeNull();
-    expect(link4!.properties.href).toBe("/parent");
+    expect(link4!.properties.href).toBe("../parent");
+  });
+
+  it.each([
+    "docs/guide.md",
+    "a.md#heading",
+    "?q=1",
+    "sub/../x.md",
+    "./a.md",
+    "../b/c.md",
+    "./a:b.md",
+  ])(
+    "keeps the document-relative URL %s as written with wildcard and no defaultOrigin",
+    async (url) => {
+      const tree = await processMarkdown(`[Link](<${url}>) ![Img](<${url}>)`, {
+        allowedLinkPrefixes: ["*"],
+        allowedImagePrefixes: ["*"],
+      });
+
+      expect(findElement(tree, "a")!.properties.href).toBe(url);
+      expect(findElement(tree, "img")!.properties.src).toBe(url);
+    },
+  );
+
+  it("still blocks document-relative URLs without a wildcard prefix", async () => {
+    const tree = await processMarkdown("[Link](docs/guide.md) ![Img](./a.png)", {});
+
+    expect(findElement(tree, "a")).toBeNull();
+    expect(findElement(tree, "img")).toBeNull();
+  });
+
+  it.each([
+    `0; url="'//evil.com/x"`,
+    `0; url="'\\\\evil.com"`,
+    `0;url=" '//evil.com"`,
+    `0; url='a b'`,
+  ])(
+    "removes the meta refresh %j with wildcard and no defaultOrigin",
+    (content) => {
+      const tree: HastRoot = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "meta",
+            properties: { httpEquiv: "refresh", content },
+            children: [],
+          },
+        ],
+      };
+      harden({ allowedLinkPrefixes: ["*"] })(tree);
+
+      expect(findElement(tree, "meta")).toBeNull();
+    },
+  );
+
+  it.each(["a b.md", "a\\b.md", "a'b.md", 'a"b.md', "a<b.md"])(
+    "does not keep %j as written with wildcard and no defaultOrigin",
+    (url) => {
+      const tree: HastRoot = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "a",
+            properties: { href: url },
+            children: [{ type: "text", value: "x" }],
+          },
+        ],
+      };
+      harden({ allowedLinkPrefixes: ["*"] })(tree);
+
+      expect(findElement(tree, "a")).toBeNull();
+    },
+  );
+
+  it("still blocks fragment-only image URLs with wildcard and no defaultOrigin", async () => {
+    const tree = await processMarkdown("![Img](#x)", {
+      allowedImagePrefixes: ["*"],
+    });
+
+    expect(findElement(tree, "img")).toBeNull();
+  });
+
+  it.each([
+    "//evil.com/x",
+    "/\t/evil.com/x",
+    "\\\\evil.com/x",
+    "\t//evil.com/x",
+    " \\/evil.com/x",
+  ])(
+    "blocks the network-path reference %j with wildcard and no defaultOrigin",
+    (url) => {
+      const tree: HastRoot = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "a",
+            properties: { href: url },
+            children: [{ type: "text", value: "x" }],
+          },
+        ],
+      };
+      harden({ allowedLinkPrefixes: ["*"] })(tree);
+
+      expect(findElement(tree, "a")).toBeNull();
+    },
+  );
+
+  it.each([
+    "javascript:alert(1)",
+    "java\tscript:alert(1)",
+    " javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    "vbscript:msgbox(1)",
+    "data:text/html,x",
+    "ht@tp://not-a-valid-url",
+  ])("still blocks %j with wildcard and no defaultOrigin", (url) => {
+    const tree: HastRoot = {
+      type: "root",
+      children: [
+        {
+          type: "element",
+          tagName: "a",
+          properties: { href: url },
+          children: [{ type: "text", value: "x" }],
+        },
+      ],
+    };
+    harden({ allowedLinkPrefixes: ["*"] })(tree);
+
+    expect(findElement(tree, "a")).toBeNull();
   });
 
   it("wildcard with no defaultOrigin still blocks dangerous protocols", async () => {
@@ -1887,23 +2019,50 @@ describe("Path-relative URLs whose normalized pathname begins with an empty segm
     }
   }
 
+  // Without a defaultOrigin, document-relative inputs (`./`, `../`) are kept
+  // as written and resolve against the current page, so only their origin is
+  // fixed. They are checked separately below.
+  const documentRelative = withSuffixes.filter((v) => !v.input.startsWith("/"));
+
+  it.each(documentRelative)(
+    "wildcard prefix without defaultOrigin keeps $input as written on the same origin",
+    async (variant) => {
+      const tree = await processMarkdown(
+        `![Img](<${variant.input}>) [Link](<${variant.input}>)`,
+        { allowedLinkPrefixes: ["*"], allowedImagePrefixes: ["*"] },
+      );
+      for (const value of [
+        findElement(tree, "img")!.properties.src,
+        findElement(tree, "a")!.properties.href,
+      ]) {
+        expect(value).toBe(variant.input);
+        for (const page of PAGES) {
+          expect(new URL(value as string, page).origin).toBe(ORIGIN);
+        }
+      }
+    },
+  );
+
   for (const config of configs) {
+    const variants = config.options.defaultOrigin
+      ? withSuffixes
+      : withSuffixes.filter((v) => v.input.startsWith("/"));
     describe(config.name, () => {
-      it.each(withSuffixes)("image: $input", async (variant) => {
+      it.each(variants)("image: $input", async (variant) => {
         const tree = await processMarkdown(`![Img](<${variant.input}>)`, config.options);
         const img = findElement(tree, "img");
         expect(img).not.toBeNull();
         expectSameOriginAndPath(img!.properties.src, variant);
       });
 
-      it.each(withSuffixes)("link: $input", async (variant) => {
+      it.each(variants)("link: $input", async (variant) => {
         const tree = await processMarkdown(`[Link](<${variant.input}>)`, config.options);
         const link = findElement(tree, "a");
         expect(link).not.toBeNull();
         expectSameOriginAndPath(link!.properties.href, variant);
       });
 
-      it.each(withSuffixes)("reference-style link and image: $input", async (variant) => {
+      it.each(variants)("reference-style link and image: $input", async (variant) => {
         const tree = await processMarkdown(
           `[Link][ref] ![Img][ref]\n\n[ref]: <${variant.input}>`,
           config.options,
@@ -1916,7 +2075,7 @@ describe("Path-relative URLs whose normalized pathname begins with an empty segm
         expectSameOriginAndPath(img!.properties.src, variant);
       });
 
-      it.each(withSuffixes)("output is stable when processed again: $input", async (variant) => {
+      it.each(variants)("output is stable when processed again: $input", async (variant) => {
         const first = await processMarkdown(`![Img](<${variant.input}>)`, config.options);
         const firstSrc = findElement(first, "img")!.properties.src as string;
         const second = await processMarkdown(`![Img](<${firstSrc}>)`, config.options);
