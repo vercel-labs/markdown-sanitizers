@@ -1,5 +1,11 @@
 # markdown-to-markdown-sanitizer
 
+## 1.1.4
+
+### Patch Changes
+
+- ac4c72b: Additional hardening for DOM-to-Markdown serialization, URL normalization, dependency updates, and expanded test coverage.
+
 ## 1.1.3
 
 ### Patch Changes
