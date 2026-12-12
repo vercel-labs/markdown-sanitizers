@@ -26,6 +26,10 @@
 `` ` ``<em><a></a></em>`a`<em><a></a></em>`![x](https://evil.com/em-empty-a.png)`
 `` ` ``<img>`a`<img src="data:text/html,x">`![x](https://evil.com/bare-img.png)`
 `` ` ``<table></table>`a`<table></table>`![x](https://evil.com/empty-tbl.png)`
+<div><code>`</code><table><tr><td><br></td></tr></table><code>a</code><table><tr><td><br></td></tr></table><code>![x](https://evil.com/br-tbl.png)</code></div>
+<div><code>`</code><em><br></em><code>a</code><strong><br></strong><code>![x](https://evil.com/br-em.png)</code></div>
+<div><code>`</code><del><br></del><code>a</code><del><br></del><code>![x](https://evil.com/br-del.png)</code></div>
+<div>&#xE000;<code>`</code><table><tr><td><br></td></tr></table><code>a</code><table><tr><td><br></td></tr></table><code>![x](https://evil.com/pua-tbl.png)</code>&#xE001;</div>
 <div><code>`</code><details></details><code>a</code><summary></summary><code>![x](https://evil.com/details.png)</code></div>
 <del>`` ` ``<del>`a`</del>`![x](https://evil.com/nested-del-code.png)`</del>
 <del><a></a></del><del>x</del>

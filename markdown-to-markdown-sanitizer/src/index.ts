@@ -64,7 +64,49 @@ function formatTableCell(content: string, node: DomLikeNode): string {
   return prefix + safeContent + " |";
 }
 
-function formatInlineCode(content: string, inTableCell: boolean): string {
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function pickInlineCodeMarkers(source: string): [string, string] {
+  let openMark = "\uE000";
+  let closeMark = "\uE001";
+  let counter = 0;
+  while (source.includes(openMark) || source.includes(closeMark)) {
+    counter++;
+    openMark = `\uE000${counter}\uE002`;
+    closeMark = `\uE001${counter}\uE002`;
+  }
+  return [openMark, closeMark];
+}
+
+function enforceInlineCodeBoundaries(
+  markdown: string,
+  openMark: string,
+  closeMark: string,
+): string {
+  const openRe = escapeRegex(openMark);
+  const closeRe = escapeRegex(closeMark);
+  let out = markdown;
+  // Separate adjacent inline code spans in the emitted stream
+  out = out.replace(new RegExp(`${closeRe}${openRe}`, "g"), " ");
+  // Separate literal backticks adjacent to inline code spans
+  out = out.replace(new RegExp("`" + openRe, "g"), "` ");
+  out = out.replace(new RegExp(closeRe + "`", "g"), " `");
+  // Separate any trailing backslash immediately before an inline code span
+  // (some renderers treat even backslash runs before "`" as escaping the "`")
+  out = out.replace(new RegExp("\\\\" + openRe, "g"), "\\ ");
+  // Remove remaining boundary markers
+  out = out.replace(new RegExp(`${openRe}|${closeRe}`, "g"), "");
+  return out;
+}
+
+function formatInlineCode(
+  content: string,
+  inTableCell: boolean,
+  openMark = "",
+  closeMark = "",
+): string {
   if (!content) return "";
   let code = content.replace(/\r?\n|\r/g, " ");
   if (inTableCell) {
@@ -81,7 +123,7 @@ function formatInlineCode(content: string, inTableCell: boolean): string {
     }
   }
   const delimiter = "`".repeat(maxBackticks + 1);
-  return delimiter + extraSpace + code + extraSpace + delimiter;
+  return openMark + delimiter + extraSpace + code + extraSpace + delimiter + closeMark;
 }
 
 function formatFencedCodeBlock(
@@ -171,6 +213,8 @@ export class MarkdownSanitizer {
   private htmlToMarkdownProcessor: TurndownService;
   private urlNormalizer: UrlNormalizer;
   private htmlSanitizer: HtmlSanitizer;
+  private codeOpenMark = "";
+  private codeCloseMark = "";
 
   constructor(options: SanitizeOptions) {
     this.options = options;
@@ -288,7 +332,12 @@ export class MarkdownSanitizer {
         !hasAncestor(node as unknown as DomLikeNode, PRE_TAGS),
       replacement: (content, node) => {
         const domNode = node as unknown as DomLikeNode;
-        return formatInlineCode(content, isInsideHeadedTableCell(domNode));
+        return formatInlineCode(
+          content,
+          isInsideHeadedTableCell(domNode),
+          this.codeOpenMark,
+          this.codeCloseMark,
+        );
       },
     });
 
@@ -300,7 +349,12 @@ export class MarkdownSanitizer {
         const domNode = node as unknown as DomLikeNode;
         const code = domNode.textContent ?? "";
         if (isInsideHeadedTableCell(domNode)) {
-          return " " + formatInlineCode(code, true) + " ";
+          return formatInlineCode(
+            code,
+            true,
+            this.codeOpenMark,
+            this.codeCloseMark,
+          );
         }
 
         let language = "";
@@ -352,7 +406,20 @@ export class MarkdownSanitizer {
       }
 
       // Step 3: Convert sanitized DOM directly to markdown using turndown
-      let result = this.htmlToMarkdownProcessor.turndown(sanitizedDom);
+      const [openMark, closeMark] = pickInlineCodeMarkers(
+        html + "\n" + (sanitizedDom.textContent ?? ""),
+      );
+      this.codeOpenMark = openMark;
+      this.codeCloseMark = closeMark;
+      let result: string;
+      try {
+        result = this.htmlToMarkdownProcessor.turndown(sanitizedDom);
+      } finally {
+        this.codeOpenMark = "";
+        this.codeCloseMark = "";
+      }
+
+      result = enforceInlineCodeBoundaries(result, openMark, closeMark);
 
       // Ensure trailing newline to match expected test output
       if (result && !result.endsWith("\n")) {

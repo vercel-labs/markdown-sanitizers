@@ -235,7 +235,15 @@ describe("HTML Sanitization", () => {
 
       const adjPre =
         "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><pre><code>`</code></pre><pre><code>a</code></pre><pre><code>b</code></pre></td></tr></tbody></table>";
-      expect(sanitize(adjPre)).toBe("| A |\n| --- |\n| `` ` ``  `a`  `b` |\n");
+      expect(sanitize(adjPre)).toBe("| A |\n| --- |\n| `` ` `` `a` `b` |\n");
+
+      const brTableBetweenCode =
+        "<div><code>`</code><table><tr><td><br></td></tr></table><code>a</code><table><tr><td><br></td></tr></table><code>b</code></div>";
+      expect(sanitize(brTableBetweenCode)).toBe("`` ` `` `a` `b`\n");
+
+      const brFormattingBetweenCode =
+        "<div><code>`</code><em><br></em><code>a</code><strong><br></strong><code>b</code><del><br></del><code>c</code></div>";
+      expect(sanitize(brFormattingBetweenCode)).toBe("`` ` `` `a` `b` `c`\n");
     });
 
     test("handles HTML lists", () => {

@@ -251,6 +251,16 @@ function hasMeaningfulDescendant(el: Element): boolean {
   return false;
 }
 
+const TRIMMING_DELIMITER_TAGS = new Set([
+  "STRONG",
+  "B",
+  "EM",
+  "I",
+  "DEL",
+  "S",
+  "STRIKE",
+]);
+
 function normalizeNoOpElements(node: Node): void {
   const children = Array.from(node.childNodes);
   for (const child of children) {
@@ -277,10 +287,19 @@ function normalizeNoOpElements(node: Node): void {
     }
 
     if (
+      TRIMMING_DELIMITER_TAGS.has(el.nodeName) &&
+      /^\s*$/.test(el.textContent ?? "") &&
+      !el.querySelector("img[src], a[href], hr, pre")
+    ) {
+      el.parentNode?.removeChild(el);
+      continue;
+    }
+
+    if (
       el.nodeName === "TABLE" &&
       !tableHasHeadingRow(el as unknown as DomLikeNode) &&
       /^\s*$/.test(el.textContent ?? "") &&
-      !el.querySelector("img[src], a[href], br, hr, pre")
+      !el.querySelector("img[src], a[href], hr, pre")
     ) {
       el.parentNode?.removeChild(el);
     }
@@ -326,8 +345,7 @@ function separateAdjacentCodeNodes(
       lastLeaf.kind === "code" ||
       (lastLeaf.kind === "text" &&
         (lastLeaf.value.endsWith("`") ||
-          (separateAfterTrailingBackslash &&
-            /(^|[^\\])(\\\\)*\\$/.test(lastLeaf.value))));
+          (separateAfterTrailingBackslash && lastLeaf.value.endsWith("\\"))));
     if (needsSpace && el.parentNode) {
       el.parentNode.insertBefore(ownerDocument.createTextNode(" "), el);
     }
