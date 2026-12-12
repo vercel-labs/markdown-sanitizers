@@ -346,6 +346,48 @@ describe("Configuration Options", () => {
         }
       });
     });
+
+    test("enforces path-segment boundaries on prefixes without trailing slashes", () => {
+      const sanitizer = new MarkdownSanitizer({
+        defaultOrigin: "https://example.com",
+        allowedLinkPrefixes: ["https://example.com/docs"],
+        allowedImagePrefixes: ["https://example.com/images"],
+      });
+
+      expect(sanitizer.sanitize("[Exact](https://example.com/docs)")).toBe(
+        "[Exact](https://example.com/docs)\n",
+      );
+      expect(sanitizer.sanitize("[Child](https://example.com/docs/intro)")).toBe(
+        "[Child](https://example.com/docs/intro)\n",
+      );
+      expect(sanitizer.sanitize("[Query](https://example.com/docs?v=1)")).toBe(
+        "[Query](https://example.com/docs?v=1)\n",
+      );
+      expect(sanitizer.sanitize("[Sibling](https://example.com/docs-evil)")).toBe(
+        "[Sibling](#)\n",
+      );
+      expect(
+        sanitizer.sanitize("![Allowed](https://example.com/images/a.png)"),
+      ).toBe("![](https://example.com/images/a.png)\n");
+      expect(
+        sanitizer.sanitize("![Sibling](https://example.com/images-evil/a.png)"),
+      ).toBe("![](/forbidden)\n");
+    });
+
+    test("encodes backslashes and enforces urlMaxLength on hash-only URLs", () => {
+      const sanitizer = new MarkdownSanitizer({
+        defaultOrigin: "https://example.com",
+        allowedLinkPrefixes: [],
+        urlMaxLength: 20,
+      });
+
+      expect(sanitizer.sanitize('<a href="#\\">x</a>`)![y](https://evil.com)`')).toBe(
+        "[x](#%5c)`)![y](https://evil.com)`\n",
+      );
+      expect(
+        sanitizer.sanitize(`[Long](#${"a".repeat(30)})`),
+      ).toBe("[Long](#)\n");
+    });
   });
 
   describe("Convenience Function Configuration", () => {

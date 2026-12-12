@@ -18,10 +18,15 @@ export class UrlNormalizer {
     }
   }
 
-  normalizeUrl(url: string, defaultOrigin?: string): string {
+  normalizeUrl(
+    url: string,
+    defaultOrigin?: string,
+    checkMaxLength = true,
+  ): string {
     try {
       const normalized = new URL(url, defaultOrigin).href;
       if (
+        checkMaxLength &&
         this.options.urlMaxLength &&
         normalized.length > this.options.urlMaxLength
       ) {
@@ -29,8 +34,8 @@ export class UrlNormalizer {
       }
       // Replace characters that could confuse markdown with %-encoded characters
       return normalized.replace(
-        /[\!\(\)\[\]`]/g,
-        (match) => `%${match.charCodeAt(0).toString(16)}`
+        /[\!\(\)\[\]`\\]/g,
+        (match) => `%${match.charCodeAt(0).toString(16)}`,
       );
     } catch {
       // Invalid URL - reject
@@ -41,7 +46,7 @@ export class UrlNormalizer {
   private isAllowedUrlInternal(
     normalizedUrl: string,
     defaultOrigin: string,
-    allowedPrefixes: string[]
+    allowedPrefixes: string[],
   ): boolean {
     if (!normalizedUrl) return false;
 
@@ -59,8 +64,8 @@ export class UrlNormalizer {
         return normalizedUrl.toLowerCase().startsWith(prefix.toLowerCase());
       }
 
-      // Handle full URL prefixes
-      const normalizedPrefix = this.normalizeUrl(prefix, defaultOrigin);
+      // Handle full URL prefixes (do not apply urlMaxLength to trusted prefixes)
+      const normalizedPrefix = this.normalizeUrl(prefix, defaultOrigin, false);
       if (!normalizedPrefix) return false;
       const normalizedPrefixUrl = tryParseUrl(normalizedPrefix, defaultOrigin);
       if (!normalizedPrefixUrl) return false;
@@ -69,7 +74,18 @@ export class UrlNormalizer {
       if (normalizedPrefixUrl.origin !== normalizedUrlUrl.origin) {
         return false;
       }
-      return normalizedUrl.startsWith(normalizedPrefix);
+      if (!normalizedUrl.startsWith(normalizedPrefix)) {
+        return false;
+      }
+      // Enforce path-segment boundary when the prefix does not end with "/"
+      if (
+        normalizedPrefix.endsWith("/") ||
+        normalizedUrl.length === normalizedPrefix.length
+      ) {
+        return true;
+      }
+      const nextChar = normalizedUrl.charAt(normalizedPrefix.length);
+      return nextChar === "/" || nextChar === "?" || nextChar === "#";
     });
   }
 
@@ -92,9 +108,19 @@ export class UrlNormalizer {
   sanitizeUrl(url: string, type: "href" | "src"): string {
     // Allow hash-only (fragment-only) URLs for links - they navigate within the current page
     if (type === "href" && url.startsWith("#")) {
-      const parsedURL = tryParseUrl(url, this.options.defaultLinkOrigin || this.options.defaultOrigin);
+      const parsedURL = tryParseUrl(
+        url,
+        this.options.defaultLinkOrigin || this.options.defaultOrigin,
+      );
       if (parsedURL && parsedURL.hash === url) {
-        return url;
+        if (this.options.urlMaxLength && url.length > this.options.urlMaxLength) {
+          return "#";
+        }
+        // Percent-encode characters that can interfere with markdown link syntax
+        return url.replace(
+          /[\\`<>\[\]!\s]/g,
+          (match) => `%${match.charCodeAt(0).toString(16).padStart(2, "0")}`,
+        );
       }
       // If it's not a valid hash-only URL, fall through to normal validation
     }

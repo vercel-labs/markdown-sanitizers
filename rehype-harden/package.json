@@ -38,17 +38,17 @@
   },
   "homepage": "https://github.com/vercel-labs/markdown-sanitizers#readme",
   "dependencies": {
-    "unist-util-visit": "^5.0.0"
+    "unist-util-visit": "^5.2.0"
   },
   "devDependencies": {
-    "@types/hast": "^3.0.4",
-    "remark-parse": "^11.0.0",
-    "remark-rehype": "^11.1.1",
+    "@types/hast": "3.0.4",
     "rehype-stringify": "^10.0.1",
-    "typescript": "^5",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "typescript": "^5.9.3",
     "unified": "^11.0.5",
-    "vite": "^7.0.6",
-    "vitest": "^3.2.4"
+    "vite": "^7.3.8",
+    "vitest": "^3.2.7"
   },
   "publishConfig": {
     "access": "public"

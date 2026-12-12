@@ -102,9 +102,17 @@ describe("HTML Sanitization", () => {
       expect(result).toBe('');
     });
 
-    test("removes data: URLs in images", () => {
+    test("removes data:text/html URLs in images", () => {
       const input =
         '<img src="data:text/html,<script>alert(\'xss\')</script>" alt="Data URL attack">';
+      const result = sanitize(input);
+      // DOMPurify 3.5+ strips non-image data: src attributes completely
+      expect(result).toBe("");
+    });
+
+    test("blocks data:image URLs in images", () => {
+      const input =
+        '<img src="data:image/png;base64,iVBORw0KGgo=" alt="Data image">';
       const result = sanitize(input);
       expect(result).toBe("![](/forbidden)\n");
     });
@@ -188,6 +196,54 @@ describe("HTML Sanitization", () => {
       expect(result).toBe(
         "| Header |\n| --- |\n| Data |\n"
       );
+    });
+
+    test("handles empty HTML tables without crashing or wiping content", () => {
+      const input = "Before <table></table> After";
+      const result = sanitize(input);
+      expect(result).toBe("Before\n\nAfter\n");
+    });
+
+    test("flattens headerless HTML tables cleanly", () => {
+      const input =
+        '<table id="a&#10;&#10;![x](https://evil.com/leak)"><tr><td>Cell 1</td><td>Cell 2</td></tr></table>';
+      const result = sanitize(input);
+      expect(result).not.toContain("<table");
+      expect(result).not.toContain("evil.com");
+      expect(result).toBe("Cell 1 Cell 2\n");
+    });
+
+    test("escapes pipes inside inline code and pre within headed GFM tables", () => {
+      const input =
+        "<table><thead><tr><th>A</th><th>B</th></tr></thead><tbody><tr><td><code>x|y\\|z\\\\|w</code></td><td><pre><code>l1\n|l2|</code></pre></td></tr></tbody></table>";
+      const result = sanitize(input);
+      expect(result).toBe(
+        "| A | B |\n| --- | --- |\n| `x\\|y\\|z\\\\\\|w` | `l1 \\|l2\\|` |\n",
+      );
+    });
+
+    test("suppresses nested and empty strikethrough tags", () => {
+      expect(sanitize("<del><del><del>text</del></del></del>")).toBe("~text~\n");
+      expect(sanitize("<del><a></a></del><del>text</del>")).toBe("~text~\n");
+      expect(sanitize("<del><img></del><del>text</del>")).toBe("~text~\n");
+    });
+
+    test("handles nested tables and adjacent pre elements inside headed tables", () => {
+      const nested =
+        '<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><table><tr><td><pre><code class="language-js">x\ny</code></pre></td></tr></table></td></tr></tbody></table>';
+      expect(sanitize(nested)).toBe("| A |\n| --- |\n| `x y` |\n");
+
+      const adjPre =
+        "<table><thead><tr><th>A</th></tr></thead><tbody><tr><td><pre><code>`</code></pre><pre><code>a</code></pre><pre><code>b</code></pre></td></tr></tbody></table>";
+      expect(sanitize(adjPre)).toBe("| A |\n| --- |\n| `` ` `` `a` `b` |\n");
+
+      const brTableBetweenCode =
+        "<div><code>`</code><table><tr><td><br></td></tr></table><code>a</code><table><tr><td><br></td></tr></table><code>b</code></div>";
+      expect(sanitize(brTableBetweenCode)).toBe("`` ` `` `a` `b`\n");
+
+      const brFormattingBetweenCode =
+        "<div><code>`</code><em><br></em><code>a</code><strong><br></strong><code>b</code><del><br></del><code>c</code></div>";
+      expect(sanitize(brFormattingBetweenCode)).toBe("`` ` `` `a` `b` `c`\n");
     });
 
     test("handles HTML lists", () => {
