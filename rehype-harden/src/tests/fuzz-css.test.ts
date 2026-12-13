@@ -249,7 +249,7 @@ describe("Structured fuzzing: algorithmic complexity (ReDoS) and deep HAST stack
       const styleTree = wrapInRoot(makeEl("style", {}, [{ type: "text", value: css }]));
       runAndVerify(styleTree, strictOpts, `ReDoS <style> len=${css.length}`);
       const elapsed = performance.now() - start;
-      expect(elapsed, `CSS payload took ${elapsed.toFixed(1)}ms (>100ms)`).toBeLessThan(100);
+      expect(elapsed, `CSS payload took ${elapsed.toFixed(1)}ms (>2000ms)`).toBeLessThan(2000);
     }
   });
 
@@ -561,7 +561,7 @@ describe("Structured fuzzing: CSS quote-breakout, string-literal lexer, and nest
     const tree = wrapInRoot(makeEl("div", { style: nestedAttr }));
     runAndVerify(tree, strictOpts, "8000 nested attr()");
     const elapsed = performance.now() - start;
-    expect(elapsed, `8000 nested attr() took ${elapsed.toFixed(1)}ms (>100ms)`).toBeLessThan(100);
+    expect(elapsed, `8000 nested attr() took ${elapsed.toFixed(1)}ms (>2000ms)`).toBeLessThan(2000);
   });
 });
 

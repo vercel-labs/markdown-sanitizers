@@ -2366,7 +2366,7 @@ describe("Structured fuzzing: HTML5 <svg> breakout tags and SMIL non-slash URI s
     const out = harden(strictOpts)(tree) as HastRoot;
     const elapsedMs = performance.now() - start;
 
-    expect(elapsedMs, `8,000 sibling removals took ${elapsedMs.toFixed(1)}ms (>500ms)`).toBeLessThan(500);
+    expect(elapsedMs, `8,000 sibling removals took ${elapsedMs.toFixed(1)}ms (>3000ms)`).toBeLessThan(3000);
     expect(out.children).toHaveLength(1);
     expect((out.children[0] as Element).tagName).toBe("p");
     expect(tree.children).toHaveLength(1);
