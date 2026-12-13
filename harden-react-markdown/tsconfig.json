@@ -24,6 +24,8 @@
     "node_modules",
     "dist",
     "**/*.test.tsx",
-    "**/*.test.ts"
+    "**/*.test.ts",
+    "**/*.test-utils.tsx",
+    "**/*.test-utils.ts"
   ]
 }

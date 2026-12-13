@@ -1,441 +1,591 @@
 import type { Element, Nodes as HastNodes, Root as HastRoot } from "hast";
-import { CONTINUE, SKIP, visit, type BuildVisitor } from "unist-util-visit";
+import {
+  BlockPolicy,
+  type BlockPolicyType,
+  type LinkBlockPolicy,
+  type ImageBlockPolicy,
+  type HardenOptions,
+  type HardenConfig,
+  type ParentContainer,
+  type SvgBreakoutState,
+  asciiToLowerCase,
+  safeGet,
+  setPlainProperty,
+  snapshotStringArrayOption,
+  snapshotChildrenArray,
+  snapshotProperties,
+} from "./utils.js";
+import {
+  normalizeDefaultOrigin,
+  normalizeAllowedProtocols,
+} from "./url.js";
+import {
+  processElementNode,
+  nextMathMLState,
+  nextSvgState,
+  nextSvgBreakoutState,
+  isForeignContentTag,
+} from "./elements.js";
+import {
+  MDX_EXPRESSION_TYPES,
+  MDX_JSX_ELEMENT_TYPES,
+  type MdxJsxElementLike,
+  snapshotMdxAttributes,
+  processMdxJsxNode,
+} from "./mdx.js";
 
-export const BlockPolicy = {
-  indicator: "indicator",
-  textOnly: "text-only",
-  remove: "remove",
-} as const;
+export {
+  BlockPolicy,
+  type BlockPolicyType,
+  type LinkBlockPolicy,
+  type ImageBlockPolicy,
+  type HardenOptions,
+};
 
-export type BlockPolicyType = (typeof BlockPolicy)[keyof typeof BlockPolicy];
+const DEFAULT_BLOCKED_IMAGE_CLASS =
+  "inline-block bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400 px-3 py-1 rounded text-sm";
+const DEFAULT_BLOCKED_LINK_CLASS = "text-gray-500";
+const VALID_BLOCK_POLICIES = new Set<string>([
+  BlockPolicy.indicator,
+  BlockPolicy.textOnly,
+  BlockPolicy.remove,
+]);
 
-/** @deprecated Use BlockPolicyType instead */
-export type LinkBlockPolicy = BlockPolicyType;
-/** @deprecated Use BlockPolicyType instead */
-export type ImageBlockPolicy = BlockPolicyType;
+export function harden(options?: HardenOptions) {
+  const opts =
+    options !== null && options !== undefined && typeof options === "object"
+      ? options
+      : {};
 
-export function harden({
-  defaultOrigin = "",
-  allowedLinkPrefixes = [],
-  allowedImagePrefixes = [],
-  allowDataImages = false,
-  allowedProtocols = [],
-  blockedImageClass = "inline-block bg-gray-200 dark:bg-gray-700 text-gray-600 dark:text-gray-400 px-3 py-1 rounded text-sm",
-  blockedLinkClass = "text-gray-500",
-  linkBlockPolicy = BlockPolicy.indicator,
-  imageBlockPolicy = BlockPolicy.indicator,
-}: {
-  defaultOrigin?: string;
-  allowedLinkPrefixes?: string[];
-  allowedImagePrefixes?: string[];
-  allowDataImages?: boolean;
-  allowedProtocols?: string[];
-  blockedImageClass?: string;
-  blockedLinkClass?: string;
-  linkBlockPolicy?: BlockPolicyType;
-  imageBlockPolicy?: BlockPolicyType;
-}) {
+  // Snapshot each option once via safeGet to prevent TOCTOU option getters,
+  // string-iterable wildcard spreading, non-boolean truthiness, and exotic class values
+  const validDefaultOrigin = normalizeDefaultOrigin(
+    safeGet(opts, "defaultOrigin"),
+  );
+  const frozenLinkPrefixes = snapshotStringArrayOption(
+    safeGet(opts, "allowedLinkPrefixes"),
+  );
+  const frozenImagePrefixes = snapshotStringArrayOption(
+    safeGet(opts, "allowedImagePrefixes"),
+  );
+  const normalizedAllowedProtocols = normalizeAllowedProtocols(
+    snapshotStringArrayOption(safeGet(opts, "allowedProtocols")),
+  );
+
+  const allowDataImages = safeGet(opts, "allowDataImages") === true;
+  const rawAllowBlob = safeGet(opts, "allowBlob");
+  const allowBlob = rawAllowBlob === undefined ? true : rawAllowBlob === true;
+
+  const rawBlockedImageClass = safeGet(opts, "blockedImageClass");
+  const blockedImageClass =
+    typeof rawBlockedImageClass === "string"
+      ? rawBlockedImageClass
+      : DEFAULT_BLOCKED_IMAGE_CLASS;
+
+  const rawBlockedLinkClass = safeGet(opts, "blockedLinkClass");
+  const blockedLinkClass =
+    typeof rawBlockedLinkClass === "string"
+      ? rawBlockedLinkClass
+      : DEFAULT_BLOCKED_LINK_CLASS;
+
+  const rawLinkPolicy = safeGet(opts, "linkBlockPolicy");
+  const linkBlockPolicy: BlockPolicyType =
+    typeof rawLinkPolicy === "string" && VALID_BLOCK_POLICIES.has(rawLinkPolicy)
+      ? (rawLinkPolicy as BlockPolicyType)
+      : BlockPolicy.indicator;
+
+  const rawImagePolicy = safeGet(opts, "imageBlockPolicy");
+  const imageBlockPolicy: BlockPolicyType =
+    typeof rawImagePolicy === "string" &&
+    VALID_BLOCK_POLICIES.has(rawImagePolicy)
+      ? (rawImagePolicy as BlockPolicyType)
+      : BlockPolicy.indicator;
+
   // Only require defaultOrigin if we have specific prefixes (not wildcard only)
   const hasSpecificLinkPrefixes =
-    allowedLinkPrefixes.length && !allowedLinkPrefixes.every((p) => p === "*");
+    frozenLinkPrefixes.length > 0 && !frozenLinkPrefixes.every((p) => p === "*");
   const hasSpecificImagePrefixes =
-    allowedImagePrefixes.length &&
-    !allowedImagePrefixes.every((p) => p === "*");
+    frozenImagePrefixes.length > 0 &&
+    !frozenImagePrefixes.every((p) => p === "*");
 
-  if (!defaultOrigin && (hasSpecificLinkPrefixes || hasSpecificImagePrefixes)) {
+  if (
+    !validDefaultOrigin &&
+    (hasSpecificLinkPrefixes || hasSpecificImagePrefixes)
+  ) {
     throw new Error(
       "defaultOrigin is required when allowedLinkPrefixes or allowedImagePrefixes are provided",
     );
   }
 
-  return (tree: HastRoot) => {
-    const visitor = createVisitor(
-      defaultOrigin,
-      allowedLinkPrefixes,
-      allowedImagePrefixes,
-      allowDataImages,
-      allowedProtocols,
-      blockedImageClass,
-      blockedLinkClass,
-      linkBlockPolicy,
-      imageBlockPolicy,
+  const config: HardenConfig = {
+    defaultOrigin: validDefaultOrigin,
+    allowedLinkPrefixes: frozenLinkPrefixes,
+    allowedImagePrefixes: frozenImagePrefixes,
+    allowDataImages,
+    allowBlob,
+    allowedProtocols: normalizedAllowedProtocols,
+    blockedImageClass,
+    blockedLinkClass,
+    linkBlockPolicy,
+    imageBlockPolicy,
+  };
+
+  return (tree: HastRoot): HastRoot => {
+    // Strip null/undefined children and materialize nodes in a single pass
+    // (handles malformed streaming ASTs as well as frozen/Proxy/getter/TOCTOU nodes).
+    return hardenTree(tree, config) as HastRoot;
+  };
+}
+
+interface TraversalFrame {
+  container: ParentContainer;
+  index: number;
+  inForeignContent: boolean;
+  inMathML: boolean;
+  inSvg: boolean;
+  svgBrokenOut: SvgBreakoutState | null;
+}
+
+function pushChildContainers(
+  stack: TraversalFrame[],
+  node: unknown,
+  inForeignContent: boolean,
+  inMathML: boolean,
+  inSvg: boolean,
+  svgBrokenOut: SvgBreakoutState | null,
+  visited: WeakSet<object>,
+): void {
+  if (!node || typeof node !== "object") return;
+  const obj = node as Record<string, unknown>;
+  // Push <template>.content first so children are processed before template content (LIFO)
+  const rawContent = safeGet(obj, "content");
+  if (rawContent && typeof rawContent === "object" && !visited.has(rawContent)) {
+    visited.add(rawContent);
+    const contentChildren = snapshotChildrenArray(
+      safeGet(rawContent, "children"),
     );
-    // Strip null/undefined children before traversal to prevent
-    // unist-util-visit from crashing on malformed ASTs (e.g. from
-    // streaming markdown parsers). See vercel/streamdown#270.
-    stripNullChildren(tree);
-    visit(tree, visitor);
-  };
+    if (contentChildren !== null) {
+      const plainContent: ParentContainer & { type: "root" } = {
+        type: "root",
+        children: contentChildren,
+      };
+      visited.add(plainContent);
+      setPlainProperty(obj, "content", plainContent);
+      stack.push({
+        container: plainContent,
+        index: 0,
+        inForeignContent,
+        inMathML,
+        inSvg,
+        svgBrokenOut,
+      });
+    }
+  }
+  if (!visited.has(obj)) {
+    const rawChildren = safeGet(obj, "children");
+    const plainChildren = snapshotChildrenArray(rawChildren);
+    if (plainChildren !== null) {
+      visited.add(obj);
+      // Write materialized plain children array back onto container (handles getters & null stripping)
+      const wroteBack = setPlainProperty(obj, "children", plainChildren);
+      const container: ParentContainer = wroteBack
+        ? (obj as unknown as ParentContainer)
+        : { children: plainChildren };
+      stack.push({
+        container,
+        index: 0,
+        inForeignContent,
+        inMathML,
+        inSvg,
+        svgBrokenOut,
+      });
+    }
+  }
 }
 
-function parseUrl(url: unknown, defaultOrigin: string): URL | null {
-  if (typeof url !== "string") return null;
+function isPlainWritableDataKey(obj: object, key: string): boolean {
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  if (!desc) return true;
+  return "value" in desc && !desc.get && !desc.set && Boolean(desc.writable);
+}
+
+function canMutateRootInPlace(node: object): boolean {
   try {
-    // Try to parse as absolute URL first
-    return new URL(url);
-  } catch {
-    // If that fails and we have a defaultOrigin, try with it
-    if (defaultOrigin) {
-      try {
-        return new URL(url, defaultOrigin);
-      } catch {
-        return null;
-      }
-    }
-    // For relative URLs without defaultOrigin, use a dummy base to parse them
-    // This allows wildcard "*" to work with relative URLs
-    if (url.startsWith("/") || url.startsWith("./") || url.startsWith("../")) {
-      try {
-        return new URL(url, "http://example.com");
-      } catch {
-        return null;
-      }
-    }
-    return null;
-  }
-}
-
-function isPathRelativeUrl(url: unknown): boolean {
-  if (typeof url !== "string") return false;
-  return url.startsWith("/") || url.startsWith("./") || url.startsWith("../");
-}
-
-/**
- * Serializes a parsed URL as a path-relative reference (path + query + hash).
- *
- * After normalization (dot segments such as `/./`, `/a/../`, `/%2e/` are
- * resolved), a pathname can begin with an empty segment, e.g. `//host/x`.
- * Emitted on its own, such a string is a network-path reference and would be
- * resolved against a different host than the one that was validated. Like the
- * WHATWG URL serializer does for this case, prefix `/.` so that the output
- * still resolves to exactly the same path on the same origin.
- */
-function toPathRelativeUrl(parsedUrl: URL): string {
-  const path = parsedUrl.pathname + parsedUrl.search + parsedUrl.hash;
-  if (parsedUrl.pathname.startsWith("//")) {
-    return "/." + path;
-  }
-  return path;
-}
-
-const safeProtocols = new Set([
-  "https:",
-  "http:",
-  "irc:",
-  "ircs:",
-  "mailto:",
-  "xmpp:",
-  "blob:",
-]);
-
-// Protocols that should NEVER be allowed for security reasons
-const blockedProtocols = new Set([
-  "javascript:",
-  "data:",
-  "file:",
-  "vbscript:",
-]);
-
-function transformUrl(
-  url: unknown,
-  allowedPrefixes: string[],
-  defaultOrigin: string,
-  allowDataImages: boolean = false,
-  isImage: boolean = false,
-  allowedProtocols: string[] = [],
-): string | null {
-  if (!url) return null;
-
-  // Allow hash-only (fragment-only) URLs - they navigate within the current page
-  if (typeof url === "string" && url.startsWith("#") && !isImage) {
-    // Hash-only URLs don't need defaultOrigin validation
-    // Just verify it's a valid fragment identifier
-    try {
-      // Use a dummy base to validate the hash format
-      const testUrl = new URL(url, "http://example.com");
-      if (testUrl.hash === url) {
-        return url;
-      }
-    } catch {
-      // Invalid hash format, fall through to normal validation
-    }
-  }
-
-  // Handle data: URLs for images if allowDataImages is enabled
-  if (typeof url === "string" && url.startsWith("data:")) {
-    // Only allow data: URLs for images when explicitly enabled
-    if (isImage && allowDataImages && url.startsWith("data:image/")) {
-      return url;
-    }
-    return null;
-  }
-
-  // Handle blob: URLs - these are browser-generated URLs for local objects
-  if (typeof url === "string" && url.startsWith("blob:")) {
-    // blob: URLs are valid and safe - they reference in-memory objects
-    // They can only reference content already loaded in the browser
-    try {
-      // Validate it's a properly formatted blob URL
-      // blob: URLs should have the format: blob:<origin>/<uuid> or blob:null/<uuid>
-      const blobUrl = new URL(url);
-      if (blobUrl.protocol === "blob:" && url.length > 5) {
-        // Ensure there's actual content after "blob:"
-        const afterProtocol = url.substring(5);
-        if (afterProtocol && afterProtocol.length > 0 && afterProtocol !== "invalid") {
-          return url;
-        }
-      }
-    } catch {
-      return null;
-    }
-    // If we get here, the blob URL is malformed
-    return null;
-  }
-
-  const parsedUrl = parseUrl(url, defaultOrigin);
-  if (!parsedUrl) return null;
-
-  // Block dangerous protocols - these should NEVER be allowed
-  // Exception: data: is allowed for images if allowDataImages is true (handled above)
-  if (blockedProtocols.has(parsedUrl.protocol)) {
-    return null;
-  }
-
-  // Check if protocol is allowed
-  const isProtocolAllowed =
-    safeProtocols.has(parsedUrl.protocol) ||
-    allowedProtocols.includes(parsedUrl.protocol) ||
-    allowedProtocols.includes("*");
-
-  if (!isProtocolAllowed) return null;
-
-  // mailto: and other custom protocols can just return as-is
-  if (parsedUrl.protocol === "mailto:" || !parsedUrl.protocol.match(/^https?:$/)) {
-    return parsedUrl.href;
-  }
-
-  // If the input is path relative, we output a path relative URL as well,
-  // however, we always run the same checks on an absolute URL and we
-  // always reconstruct the output from the parsed URL to ensure that
-  // the output is always a valid URL.
-  const inputWasRelative = isPathRelativeUrl(url);
-  if (
-    parsedUrl &&
-    allowedPrefixes.some((prefix) => {
-      const parsedPrefix = parseUrl(prefix, defaultOrigin);
-      if (!parsedPrefix) {
-        return false;
-      }
-      if (parsedPrefix.origin !== parsedUrl.origin) {
-        return false;
-      }
-      return parsedUrl.href.startsWith(parsedPrefix.href);
-    })
-  ) {
-    if (inputWasRelative) {
-      return toPathRelativeUrl(parsedUrl);
-    }
-    return parsedUrl.href;
-  }
-
-  // Check for wildcard - allow all URLs
-  if (allowedPrefixes.includes("*")) {
-    // Wildcard only allows http and https URLs
-    if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-      return null;
-    }
-    if (inputWasRelative) {
-      return toPathRelativeUrl(parsedUrl);
-    }
-    return parsedUrl.href;
-  }
-  return null;
-}
-
-function stripNullChildren(node: HastNodes) {
-  if ("children" in node && Array.isArray(node.children)) {
-    node.children = node.children.filter((child: unknown) => child != null);
-    for (const child of node.children) {
-      stripNullChildren(child);
-    }
-  }
-}
-
-const SEEN = Symbol("node-seen");
-
-type BlockedResult = { type: "remove" } | { type: "replace"; element: Element };
-
-function resolveLinkBlockPolicy(
-  node: Element,
-  policy: BlockPolicyType,
-  blockedLinkClass: string,
-): BlockedResult {
-  if (policy === BlockPolicy.remove) {
-    return { type: "remove" };
-  }
-
-  if (policy === BlockPolicy.textOnly) {
-    return {
-      type: "replace",
-      element: {
-        type: "element",
-        tagName: "span",
-        properties: {},
-        children: [...node.children],
-      },
-    };
-  }
-
-  // "indicator" - default behavior
-  return {
-    type: "replace",
-    element: {
-      type: "element",
-      tagName: "span",
-      properties: {
-        title: "Blocked URL: " + String(node.properties.href),
-        class: blockedLinkClass,
-      },
-      children: [
-        ...node.children,
-        {
-          type: "text",
-          value: " [blocked]",
-        },
-      ],
-    },
-  };
-}
-
-function resolveImageBlockPolicy(
-  node: Element,
-  policy: BlockPolicyType,
-  blockedImageClass: string,
-): BlockedResult {
-  if (policy === BlockPolicy.remove) {
-    return { type: "remove" };
-  }
-
-  if (policy === BlockPolicy.textOnly) {
-    const altText = String(node.properties.alt || "");
-    if (!altText) {
-      return { type: "remove" };
-    }
-    return {
-      type: "replace",
-      element: {
-        type: "element",
-        tagName: "span",
-        properties: {},
-        children: [{ type: "text", value: altText }],
-      },
-    };
-  }
-
-  // "indicator" - default behavior
-  return {
-    type: "replace",
-    element: {
-      type: "element",
-      tagName: "span",
-      properties: {
-        class: blockedImageClass,
-      },
-      children: [
-        {
-          type: "text",
-          value:
-            "[Image blocked: " +
-            String(node.properties.alt || "No description") +
-            "]",
-        },
-      ],
-    },
-  };
-}
-
-const createVisitor = (
-  defaultOrigin: string,
-  allowedLinkPrefixes: string[],
-  allowedImagePrefixes: string[],
-  allowDataImages: boolean,
-  allowedProtocols: string[],
-  blockedImageClass: string,
-  blockedLinkClass: string,
-  linkBlockPolicy: BlockPolicyType,
-  imageBlockPolicy: BlockPolicyType,
-): BuildVisitor<HastNodes> => {
-  const visitor: BuildVisitor<HastNodes> = (node, index, parent) => {
     if (
-      node.type !== "element" ||
-      // @ts-expect-error
-      node[SEEN]
+      !Object.isExtensible(node) ||
+      Object.getPrototypeOf(node) !== Object.prototype
     ) {
-      return CONTINUE;
+      return false;
     }
-
-    if (node.tagName === "a") {
-      const transformedUrl = transformUrl(
-        node.properties.href,
-        allowedLinkPrefixes,
-        defaultOrigin,
-        false,
-        false,
-        allowedProtocols,
-      );
-      if (transformedUrl === null) {
-        // @ts-expect-error
-        node[SEEN] = true;
-        // We need to eagerly visit children so that we catch any nested nastiness as well,
-        // prior to modifying the node's parent.
-        visit(node, visitor);
-        if (parent && typeof index === "number") {
-          const result = resolveLinkBlockPolicy(node, linkBlockPolicy, blockedLinkClass);
-          if (result.type === "remove") {
-            parent.children.splice(index, 1);
-            return [SKIP, index];
-          }
-          parent.children[index] = result.element;
-        }
-        return SKIP;
-      } else {
-        node.properties.href = transformedUrl;
-        node.properties.target = "_blank";
-        node.properties.rel = "noopener noreferrer";
-        return CONTINUE;
+    for (const key of [
+      "type",
+      "tagName",
+      "properties",
+      "children",
+      "content",
+      "value",
+      "name",
+      "attributes",
+    ]) {
+      if (!isPlainWritableDataKey(node, key)) {
+        return false;
       }
     }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
-    if (node.tagName === "img") {
-      const transformedUrl = transformUrl(
-        node.properties.src,
-        allowedImagePrefixes,
-        defaultOrigin,
-        allowDataImages,
-        true,
-        allowedProtocols,
+function materializeTemplateContent(
+  rawContent: unknown,
+): (ParentContainer & { type: "root" }) | null {
+  if (!rawContent || typeof rawContent !== "object") return null;
+  const contentChildren = snapshotChildrenArray(
+    safeGet(rawContent, "children"),
+  );
+  if (contentChildren === null) return null;
+  return { type: "root", children: contentChildren };
+}
+
+function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
+  const visited = new WeakSet<object>();
+  const visitedContainers = new WeakSet<object>();
+  const stack: TraversalFrame[] = [];
+
+  if (!tree || typeof tree !== "object") {
+    return tree;
+  }
+
+  // Always materialize a fresh plain root node (defeating Proxy-wrapped roots)
+  // and return it; sync sanitized fields back onto `tree` when `canMutateRootInPlace(tree)`
+  // holds so direct callers ignoring the return value continue to see the hardened tree.
+  let rootNode: HastNodes;
+  const rawRootType = safeGet(tree, "type");
+  const rootType = typeof rawRootType === "string" ? rawRootType : "";
+  const syncBack = canMutateRootInPlace(tree);
+
+  if (
+    rootType === "raw" ||
+    rootType === "comment" ||
+    (rootType && MDX_EXPRESSION_TYPES.has(rootType))
+  ) {
+    if (syncBack) {
+      setPlainProperty(tree, "type", rootType);
+      setPlainProperty(tree, "value", "");
+    }
+    return { type: "root", children: [] };
+  }
+
+  if (rootType === "text") {
+    const rawVal = safeGet(tree, "value");
+    const safeText = typeof rawVal === "string" ? rawVal : "";
+    if (syncBack) {
+      setPlainProperty(tree, "type", "text");
+      setPlainProperty(tree, "value", safeText);
+    }
+    return { type: "text", value: safeText };
+  }
+
+  if (rootType && MDX_JSX_ELEMENT_TYPES.has(rootType)) {
+    visitedContainers.add(tree);
+    const rawName = safeGet(tree, "name");
+    rootNode = {
+      type: rootType,
+      name: rawName === undefined ? null : rawName,
+      attributes: snapshotMdxAttributes(safeGet(tree, "attributes")),
+      children: snapshotChildrenArray(safeGet(tree, "children")) ?? [],
+    } as unknown as HastNodes;
+    const action = processMdxJsxNode(
+      rootNode as unknown as MdxJsxElementLike,
+      -1,
+      null,
+      config,
+      false,
+      false,
+      false,
+    );
+    if (action === "continue") {
+      const rootMathML = nextMathMLState(rootNode, false);
+      const rootSvg = nextSvgState(rootNode, false, rootMathML);
+      pushChildContainers(
+        stack,
+        rootNode,
+        isForeignContentTag(rootNode),
+        rootMathML,
+        rootSvg,
+        nextSvgBreakoutState(rootNode, false, rootSvg, null),
+        visited,
       );
-      if (transformedUrl === null) {
-        // @ts-expect-error
-        node[SEEN] = true;
-        visit(node, visitor);
-        if (parent && typeof index === "number") {
-          const result = resolveImageBlockPolicy(node, imageBlockPolicy, blockedImageClass);
-          if (result.type === "remove") {
-            parent.children.splice(index, 1);
-            return [SKIP, index];
-          }
-          parent.children[index] = result.element;
-        }
-        return SKIP;
-      } else {
-        node.properties.src = transformedUrl;
-        return CONTINUE;
+    }
+  } else if (rootType === "element") {
+    visitedContainers.add(tree);
+    const rawTag = safeGet(tree, "tagName");
+    const cloned: Record<string, unknown> = {
+      type: "element",
+      tagName: rawTag,
+      properties: snapshotProperties(safeGet(tree, "properties")),
+      children: snapshotChildrenArray(safeGet(tree, "children")) ?? [],
+    };
+    if (typeof rawTag === "string" && asciiToLowerCase(rawTag) === "template") {
+      const plainContent = materializeTemplateContent(safeGet(tree, "content"));
+      if (plainContent) {
+        cloned.content = plainContent;
       }
     }
+    rootNode = cloned as unknown as HastNodes;
+    const action = processElementNode(
+      rootNode as Element,
+      -1,
+      null,
+      config,
+      false,
+      false,
+      false,
+      null,
+    );
+    if (action === "continue") {
+      const rootMathML = nextMathMLState(rootNode, false);
+      const rootSvg = nextSvgState(rootNode, false, rootMathML);
+      pushChildContainers(
+        stack,
+        rootNode,
+        isForeignContentTag(rootNode),
+        rootMathML,
+        rootSvg,
+        nextSvgBreakoutState(rootNode, false, rootSvg, null),
+        visited,
+      );
+    }
+  } else {
+    visitedContainers.add(tree);
+    const plainChildren = snapshotChildrenArray(safeGet(tree, "children"));
+    const rawVal = safeGet(tree, "value");
+    const cloned: Record<string, unknown> = {
+      type: rootType || "root",
+    };
+    if (plainChildren !== null) {
+      cloned.children = plainChildren;
+    }
+    if (typeof rawVal === "string") {
+      cloned.value = rawVal;
+    }
+    rootNode = cloned as unknown as HastNodes;
+    pushChildContainers(stack, rootNode, false, false, false, null, visited);
+  }
 
-    return CONTINUE;
-  };
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.index >= frame.container.children.length) {
+      stack.pop();
+      continue;
+    }
 
-  return visitor;
-};
+    const idx = frame.index;
+    const node = frame.container.children[idx] as HastNodes;
+
+    if (!node || typeof node !== "object") {
+      frame.container.children.splice(idx, 1);
+      continue;
+    }
+
+    // Read node.type ONCE to defeat TOCTOU getters/Proxies
+    const rawNodeType = safeGet(node, "type");
+    const nodeType = typeof rawNodeType === "string" ? rawNodeType : "";
+
+    // Drop unparsed HAST raw nodes, HTML comments (preventing comment mXSS breakouts),
+    // and MDX expression/ESM nodes
+    if (
+      nodeType === "raw" ||
+      nodeType === "comment" ||
+      (nodeType && MDX_EXPRESSION_TYPES.has(nodeType))
+    ) {
+      frame.container.children.splice(idx, 1);
+      continue;
+    }
+
+    if (nodeType === "text") {
+      const textVal = safeGet(node, "value");
+      const safeText = typeof textVal === "string" ? textVal : "";
+      frame.container.children[idx] = { type: "text", value: safeText };
+      frame.index++;
+      continue;
+    }
+
+    if (nodeType && MDX_JSX_ELEMENT_TYPES.has(nodeType)) {
+      if (visitedContainers.has(node)) {
+        frame.container.children.splice(idx, 1);
+        continue;
+      }
+      visitedContainers.add(node);
+      // Unconditionally materialize into a fresh plain MDX JSX object
+      const rawName = safeGet(node, "name");
+      const targetMdx: MdxJsxElementLike = {
+        type: nodeType,
+        name: (rawName === undefined ? null : rawName) as string | null,
+        attributes: snapshotMdxAttributes(safeGet(node, "attributes")),
+        children: snapshotChildrenArray(safeGet(node, "children")) ?? [],
+      };
+      frame.container.children[idx] = targetMdx;
+      const action = processMdxJsxNode(
+        targetMdx,
+        idx,
+        frame.container,
+        config,
+        frame.inForeignContent,
+        frame.inMathML,
+        frame.inSvg,
+        frame.svgBrokenOut,
+      );
+      if (action === "remove") {
+        continue;
+      }
+      frame.index++;
+      if (action === "continue") {
+        const current = frame.container.children[idx];
+        const childForeign =
+          frame.inForeignContent || isForeignContentTag(current);
+        const childMathML = nextMathMLState(current, frame.inMathML);
+        const childSvg = nextSvgState(current, frame.inSvg, childMathML);
+        const childSvgBrokenOut = nextSvgBreakoutState(
+          current,
+          frame.inSvg,
+          childSvg,
+          frame.svgBrokenOut,
+        );
+        pushChildContainers(
+          stack,
+          current,
+          childForeign,
+          childMathML,
+          childSvg,
+          childSvgBrokenOut,
+          visited,
+        );
+      }
+      continue;
+    }
+
+    if (nodeType === "element") {
+      if (visitedContainers.has(node)) {
+        frame.container.children.splice(idx, 1);
+        continue;
+      }
+      visitedContainers.add(node);
+      // Unconditionally materialize into a fresh plain HAST element object
+      const rawTag = safeGet(node, "tagName");
+      const cloned: Record<string, unknown> = {
+        type: "element",
+        tagName: rawTag,
+        properties: snapshotProperties(safeGet(node, "properties")),
+        children: snapshotChildrenArray(safeGet(node, "children")) ?? [],
+      };
+      if (typeof rawTag === "string" && asciiToLowerCase(rawTag) === "template") {
+        const plainContent = materializeTemplateContent(safeGet(node, "content"));
+        if (plainContent) {
+          cloned.content = plainContent;
+        }
+      }
+      const targetNode = cloned as unknown as Element;
+      frame.container.children[idx] = targetNode;
+      const action = processElementNode(
+        targetNode,
+        idx,
+        frame.container,
+        config,
+        frame.inForeignContent,
+        frame.inMathML,
+        frame.inSvg,
+        frame.svgBrokenOut,
+      );
+      if (action === "remove") {
+        // Element was spliced out at idx; keep frame.index so shifted sibling is visited next
+        continue;
+      }
+      frame.index++;
+      if (action === "continue") {
+        const current = frame.container.children[idx];
+        const childForeign =
+          frame.inForeignContent || isForeignContentTag(current);
+        const childMathML = nextMathMLState(current, frame.inMathML);
+        const childSvg = nextSvgState(current, frame.inSvg, childMathML);
+        const childSvgBrokenOut = nextSvgBreakoutState(
+          current,
+          frame.inSvg,
+          childSvg,
+          frame.svgBrokenOut,
+        );
+        // Descend into the current node at idx (which may be a replacement <span>/<g>/<mrow>)
+        pushChildContainers(
+          stack,
+          current,
+          childForeign,
+          childMathML,
+          childSvg,
+          childSvgBrokenOut,
+          visited,
+        );
+      }
+      continue;
+    }
+
+    // Unknown node type: unconditionally materialize into a fresh plain object
+    if (visitedContainers.has(node)) {
+      frame.container.children.splice(idx, 1);
+      continue;
+    }
+    const plainChildren = snapshotChildrenArray(safeGet(node, "children"));
+    const rawVal = safeGet(node, "value");
+    const clonedUnknown: Record<string, unknown> = {
+      type: nodeType || "unknown",
+    };
+    if (plainChildren !== null) {
+      visitedContainers.add(node);
+      clonedUnknown.children = plainChildren;
+    }
+    if (typeof rawVal === "string") {
+      clonedUnknown.value = rawVal;
+    }
+    frame.container.children[idx] = clonedUnknown;
+    frame.index++;
+    if (plainChildren !== null) {
+      pushChildContainers(
+        stack,
+        clonedUnknown,
+        frame.inForeignContent,
+        frame.inMathML,
+        frame.inSvg,
+        frame.svgBrokenOut,
+        visited,
+      );
+    }
+  }
+
+  if (syncBack) {
+    const src = rootNode as unknown as Record<string, unknown>;
+    for (const key of [
+      "type",
+      "tagName",
+      "properties",
+      "children",
+      "content",
+      "value",
+      "name",
+      "attributes",
+    ]) {
+      if (key in src) {
+        setPlainProperty(tree, key, src[key]);
+      } else if (key === "content" || key === "children") {
+        try {
+          if (key in (tree as object)) {
+            delete (tree as unknown as Record<string, unknown>)[key];
+          }
+        } catch {
+          // Ignore Proxy deleteProperty traps or non-configurable properties
+        }
+      }
+    }
+  }
+
+  return rootNode;
+}

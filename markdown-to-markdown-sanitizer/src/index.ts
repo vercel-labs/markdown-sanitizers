@@ -4,208 +4,50 @@ import remarkRehype from "remark-rehype";
 import rehypeRaw from "rehype-raw";
 import rehypeStringify from "rehype-stringify";
 import TurndownService from "turndown";
-import { UrlNormalizer } from "./url-normalizer.js";
 import {
+  snapshotSanitizeOptions,
+  UrlNormalizer,
+} from "./url-normalizer.js";
+import { HtmlSanitizer } from "./html-sanitizer.js";
+import {
+  canUseFencedCodeBlock,
   DomLikeNode,
-  HtmlSanitizer,
+  findAncestor,
+  hasAncestor,
+  hasInlineCodeInDom,
   isHeadingRow,
   isInsideHeadedTableCell,
   tableHasHeadingRow,
-} from "./html-sanitizer.js";
+} from "./dom-helpers.js";
+import {
+  collapseBlankLines,
+  collapseLineSeparatorsToSpace,
+  commonmarkEscape,
+  enforceInlineCodeBoundaries,
+  formatFencedCodeBlock,
+  formatInlineCode,
+  formatTableCell,
+  guardTrailingBackslash,
+  HAS_LINE_SEPARATOR_RE,
+  HAS_MARKDOWN_SYNTAX_CHAR_RE,
+  hasBlockDescendant,
+  isFirstElementSibling,
+  LINE_SEPARATOR_RE,
+  MARKDOWN_SYNTAX_CHAR_RE,
+  pickInlineCodeMarkers,
+  trimInlineDelimiterEdges,
+  wrapInlineDelimiterSafely,
+} from "./markdown-formatting.js";
 import { SanitizeOptions } from "./types.js";
 
-// Re-export types for convenience
+// Re-export types and escaping helper for convenience
 export type { SanitizeOptions, HtmlSanitizeOptions } from "./types.js";
-
-function findAncestor(
-  node: DomLikeNode | null | undefined,
-  tagName: string,
-): DomLikeNode | null {
-  let current = node?.parentNode ?? null;
-  while (current) {
-    if (current.nodeName === tagName) {
-      return current;
-    }
-    current = current.parentNode ?? null;
-  }
-  return null;
-}
-
-function hasAncestor(
-  node: DomLikeNode | null | undefined,
-  tagNames: Set<string>,
-): boolean {
-  let current = node?.parentNode ?? null;
-  while (current) {
-    if (tagNames.has(current.nodeName)) {
-      return true;
-    }
-    current = current.parentNode ?? null;
-  }
-  return false;
-}
-
-function escapePipesForTableCell(text: string): string {
-  // Ensure pipes inside table cells are escaped
-  return text.replace(/(\\*)\|/g, (_match, slashes: string) =>
-    slashes.length % 2 === 0 ? `${slashes}\\|` : `${slashes}|`,
-  );
-}
-
-function formatTableCell(content: string, node: DomLikeNode): string {
-  const siblings = node.parentNode?.childNodes
-    ? Array.from(node.parentNode.childNodes)
-    : [];
-  const index = siblings.indexOf(node);
-  const prefix = index === 0 ? "| " : " ";
-  const safeContent = escapePipesForTableCell(
-    content.replace(/\r?\n|\r/g, " ").trim(),
-  );
-  return prefix + safeContent + " |";
-}
-
-function escapeRegex(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function pickInlineCodeMarkers(source: string): [string, string] {
-  let openMark = "\uE000";
-  let closeMark = "\uE001";
-  let counter = 0;
-  while (source.includes(openMark) || source.includes(closeMark)) {
-    counter++;
-    openMark = `\uE000${counter}\uE002`;
-    closeMark = `\uE001${counter}\uE002`;
-  }
-  return [openMark, closeMark];
-}
-
-function enforceInlineCodeBoundaries(
-  markdown: string,
-  openMark: string,
-  closeMark: string,
-): string {
-  const openRe = escapeRegex(openMark);
-  const closeRe = escapeRegex(closeMark);
-  let out = markdown;
-  // Separate adjacent inline code spans in the emitted stream
-  out = out.replace(new RegExp(`${closeRe}${openRe}`, "g"), " ");
-  // Separate literal backticks adjacent to inline code spans
-  out = out.replace(new RegExp("`" + openRe, "g"), "` ");
-  out = out.replace(new RegExp(closeRe + "`", "g"), " `");
-  // Separate any trailing backslash immediately before an inline code span
-  // (some renderers treat even backslash runs before "`" as escaping the "`")
-  out = out.replace(new RegExp("\\\\" + openRe, "g"), "\\ ");
-  // Remove remaining boundary markers
-  out = out.replace(new RegExp(`${openRe}|${closeRe}`, "g"), "");
-  return out;
-}
-
-function formatInlineCode(
-  content: string,
-  inTableCell: boolean,
-  openMark = "",
-  closeMark = "",
-): string {
-  if (!content) return "";
-  let code = content.replace(/\r?\n|\r/g, " ");
-  if (inTableCell) {
-    code = escapePipesForTableCell(code);
-  }
-  const extraSpace = /^`|^ .*?[^ ].* $|`$/.test(code) ? " " : "";
-  // Choose a delimiter longer than any backtick run in the content
-  let maxBackticks = 0;
-  const backtickRegex = /`+/g;
-  let match: RegExpExecArray | null;
-  while ((match = backtickRegex.exec(code))) {
-    if (match[0].length > maxBackticks) {
-      maxBackticks = match[0].length;
-    }
-  }
-  const delimiter = "`".repeat(maxBackticks + 1);
-  return openMark + delimiter + extraSpace + code + extraSpace + delimiter + closeMark;
-}
-
-function formatFencedCodeBlock(
-  code: string,
-  language: string,
-  fenceOption: string,
-): string {
-  const fenceChar = (fenceOption || "```").charAt(0);
-  const escapedFenceChar = fenceChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  let fenceSize = Math.max(3, (fenceOption || "```").length);
-  const fenceInCodeRegex = new RegExp(`${escapedFenceChar}{3,}`, "g");
-
-  let match: RegExpExecArray | null;
-  while ((match = fenceInCodeRegex.exec(code))) {
-    if (match[0].length >= fenceSize) {
-      fenceSize = match[0].length + 1;
-    }
-  }
-
-  const fence = fenceChar.repeat(fenceSize);
-  return (
-    "\n\n" +
-    fence +
-    language +
-    "\n" +
-    code.replace(/\n$/, "") +
-    "\n" +
-    fence +
-    "\n\n"
-  );
-}
+export { commonmarkEscape } from "./markdown-formatting.js";
 
 const STRIKETHROUGH_TAGS = new Set(["DEL", "S", "STRIKE"]);
 const PRE_TAGS = new Set(["PRE"]);
-
-export function commonmarkEscape(str: string): string {
-  const markdownSyntaxCharacters = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
-  // From the CommonMark spec 0.31.2 section 2.4:
-  // Any ASCII punctuation character may be backslash-escaped.
-  // Backslashes before other characters are treated as literal backslashes.
-  // If a backslash is itself escaped, the following character is not escaped.
-
-  let result = "";
-  let i = 0;
-
-  while (i < str.length) {
-    const char = str[i];
-
-    if (char === "\\") {
-      // Check if this is an escaped backslash (\\)
-      if (i + 1 < str.length && str[i + 1] === "\\") {
-        // This is an escaped backslash - keep both backslashes
-        result += "\\\\";
-        i += 2;
-        continue;
-      }
-
-      // Check if the next character is escapable (a punctuation character)
-      if (i + 1 < str.length && markdownSyntaxCharacters.includes(str[i + 1])) {
-        // Valid escape sequence - keep the backslash and the character as is
-        result += str[i] + str[i + 1];
-        i += 2;
-        continue;
-      }
-
-      // Backslash before non-escapable character - treat backslash as literal
-      // Don't escape it, just add it as is
-      result += char;
-      i++;
-    } else if (markdownSyntaxCharacters.includes(char)) {
-      // Escape special markdown characters
-      result += "\\" + char;
-      i++;
-    } else {
-      // Regular character
-      result += char;
-      i++;
-    }
-  }
-
-  return result;
-}
+const LINK_TAGS = new Set(["A"]);
+const LI_TAGS = new Set(["LI"]);
 
 export class MarkdownSanitizer {
   private options: SanitizeOptions;
@@ -215,12 +57,11 @@ export class MarkdownSanitizer {
   private htmlSanitizer: HtmlSanitizer;
   private codeOpenMark = "";
   private codeCloseMark = "";
+  private hasCodeInDoc = false;
+  private escapeEmphasisInText = false;
 
   constructor(options: SanitizeOptions) {
-    this.options = options;
-    if (!this.options.defaultOrigin) {
-      throw new Error("defaultOrigin is required");
-    }
+    this.options = snapshotSanitizeOptions(options);
 
     // Create unified processor for markdown to HTML with raw HTML support
     this.markdownToHtmlProcessor = unified()
@@ -245,18 +86,149 @@ export class MarkdownSanitizer {
       if (this.options.sanitizeForCommonmark) {
         return commonmarkEscape(str);
       }
-      const markdownSyntaxCharacters =
-        /[\<\>\&\"\'\[\]\:\=\/\!\(\)\\\@\.\`\~\|]/g;
       // If anything dangerous is found, encode it using HTML entities which
-      // are supported by markdown.
-      if (markdownSyntaxCharacters.test(str)) {
-        return str.replace(
-          markdownSyntaxCharacters,
+      // are supported by markdown. When inline code/pre is present in the
+      // document, also escape * and _ so text delimiters cannot pair across
+      // code spans in downstream emStrong tokenizers.
+      if (HAS_MARKDOWN_SYNTAX_CHAR_RE.test(str)) {
+        const encoded = str.replace(
+          MARKDOWN_SYNTAX_CHAR_RE,
           (char) => `&${char.charCodeAt(0).toString(16)};`,
         );
+        return this.escapeEmphasisInText
+          ? encoded.replace(/([*_])/g, "\\$1")
+          : encoded;
       }
       return defaultEscape(str);
     };
+
+    // ATX headings flattened to single line so <br> never splits a heading into a sibling paragraph
+    this.htmlToMarkdownProcessor.addRule("heading", {
+      filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
+      replacement: (content, node) => {
+        const hLevel = Number(node.nodeName.charAt(1));
+        const singleLine = collapseLineSeparatorsToSpace(content).trim();
+        if (!singleLine) {
+          return "";
+        }
+        return "\n\n" + "#".repeat(hLevel) + " " + singleLine + "\n\n";
+      },
+    });
+
+    // Emphasis, strong, and inline link rules with trailing-backslash and paragraph-break protection
+    this.htmlToMarkdownProcessor.addRule("emphasis", {
+      filter: ["em", "i"],
+      replacement: (content, node, options) => {
+        if (!content.trim()) {
+          return "";
+        }
+        if (hasBlockDescendant(node as unknown as DomLikeNode)) {
+          return content;
+        }
+        const collapsed = collapseBlankLines(trimInlineDelimiterEdges(content));
+        if (!collapsed.trim()) {
+          return "";
+        }
+        // Prevent emStrong tokenizers from matching "*" inside enclosed inline code spans
+        if (
+          this.codeOpenMark &&
+          collapsed.includes(this.codeOpenMark) &&
+          collapsed.includes("*")
+        ) {
+          return collapsed;
+        }
+        const safeContent = this.options.sanitizeForCommonmark
+          ? guardTrailingBackslash(collapsed)
+          : collapsed;
+        const delimiter = options.emDelimiter ?? "*";
+        return wrapInlineDelimiterSafely(
+          safeContent,
+          delimiter,
+          node as unknown as DomLikeNode,
+          this.hasCodeInDoc,
+          this.codeOpenMark,
+          this.codeCloseMark,
+        );
+      },
+    });
+
+    this.htmlToMarkdownProcessor.addRule("strong", {
+      filter: ["strong", "b"],
+      replacement: (content, node, options) => {
+        if (!content.trim()) {
+          return "";
+        }
+        if (hasBlockDescendant(node as unknown as DomLikeNode)) {
+          return content;
+        }
+        const collapsed = collapseBlankLines(trimInlineDelimiterEdges(content));
+        if (!collapsed.trim()) {
+          return "";
+        }
+        // Prevent emStrong tokenizers from matching "*" inside enclosed inline code spans
+        if (
+          this.codeOpenMark &&
+          collapsed.includes(this.codeOpenMark) &&
+          collapsed.includes("*")
+        ) {
+          return collapsed;
+        }
+        const safeContent = this.options.sanitizeForCommonmark
+          ? guardTrailingBackslash(collapsed)
+          : collapsed;
+        const delimiter = options.strongDelimiter ?? "**";
+        return wrapInlineDelimiterSafely(
+          safeContent,
+          delimiter,
+          node as unknown as DomLikeNode,
+          this.hasCodeInDoc,
+          this.codeOpenMark,
+          this.codeCloseMark,
+        );
+      },
+    });
+
+    this.htmlToMarkdownProcessor.addRule("inlineLink", {
+      filter: (node, options) =>
+        Boolean(
+          options.linkStyle === "inlined" &&
+            node.nodeName === "A" &&
+            node.getAttribute("href"),
+        ),
+      replacement: (content, node) => {
+        const rawHref = node.getAttribute("href") ?? "";
+        const escapedHref = rawHref.replace(/([<>()])/g, "\\$1");
+        const href =
+          escapedHref.indexOf(" ") >= 0 ? `<${escapedHref}>` : escapedHref;
+        const rawTitle = node.getAttribute("title");
+        const cleanTitle = rawTitle
+          ? rawTitle.replace(/\n[\s\n]*/g, "\n")
+          : "";
+        const title = cleanTitle ? cleanTitle.replace(/"/g, '\\"') : "";
+        const titlePart = title ? ` "${title}"` : "";
+        const singleLineContent = collapseLineSeparatorsToSpace(content).trim();
+        const inListItem = hasAncestor(
+          node as unknown as DomLikeNode,
+          LI_TAGS,
+        );
+        // Prevent list-leading [], [x], [X] links from triggering Showdown tasklist
+        // checkbox replacement and corrupting adjacent HTML tags.
+        if (inListItem && !singleLineContent) {
+          return "";
+        }
+        let safeContent = this.options.sanitizeForCommonmark
+          ? guardTrailingBackslash(singleLineContent)
+          : singleLineContent;
+        if (inListItem) {
+          if (safeContent === "x") {
+            safeContent = "&#x78;";
+          } else if (safeContent === "X") {
+            safeContent = "&#x58;";
+          }
+        }
+        return `[${safeContent}](${href}${titlePart})`;
+      },
+    });
 
     // GFM strikethrough
     this.htmlToMarkdownProcessor.addRule("strikethrough", {
@@ -268,7 +240,45 @@ export class MarkdownSanitizer {
         if (hasAncestor(node as unknown as DomLikeNode, STRIKETHROUGH_TAGS)) {
           return content;
         }
-        return "~" + content + "~";
+        // GFM strikethrough cannot span multiple lines or block boundaries
+        if (HAS_LINE_SEPARATOR_RE.test(content)) {
+          return content;
+        }
+        // When the document contains inline code, unwrap strikethrough that
+        // contains literal or escaped "~" so closing delimiters cannot collide
+        // with internal tildes or split into an unbalanced "~" before code spans.
+        if (this.hasCodeInDoc && content.includes("~")) {
+          return content;
+        }
+        // When strikethrough contains inline code, only wrap a clean single code span
+        // with no internal "~" or extra text so downstream GFM del tokenizers cannot
+        // leave an unmatched "~" that breaks into a subsequent code span.
+        if (this.codeOpenMark && content.includes(this.codeOpenMark)) {
+          const isCleanSingleCodeSpan =
+            !content.includes("~") &&
+            content.startsWith(this.codeOpenMark) &&
+            content.endsWith(this.codeCloseMark) &&
+            content.indexOf(this.codeCloseMark) ===
+              content.length - this.codeCloseMark.length;
+          if (!isCleanSingleCodeSpan) {
+            return content;
+          }
+        }
+        const trimmedContent = trimInlineDelimiterEdges(content);
+        if (!trimmedContent) {
+          return "";
+        }
+        const safeContent = this.options.sanitizeForCommonmark
+          ? guardTrailingBackslash(trimmedContent)
+          : trimmedContent;
+        return wrapInlineDelimiterSafely(
+          safeContent,
+          "~",
+          node as unknown as DomLikeNode,
+          this.hasCodeInDoc,
+          this.codeOpenMark,
+          this.codeCloseMark,
+        );
       },
     });
 
@@ -287,7 +297,7 @@ export class MarkdownSanitizer {
           const trimmed = content.trim();
           return trimmed ? trimmed + " " : "";
         }
-        return formatTableCell(content, domNode);
+        return formatTableCell(content, isFirstElementSibling(domNode));
       },
     });
 
@@ -301,12 +311,15 @@ export class MarkdownSanitizer {
           return trimmed ? trimmed + "\n\n" : "";
         }
         let borderCells = "";
-        if (isHeadingRow(domNode) && domNode.childNodes) {
-          const cells = Array.from(domNode.childNodes).filter(
-            (n) => n.nodeType === 1,
-          );
-          for (const cellNode of cells) {
-            borderCells += formatTableCell("---", cellNode);
+        if (isHeadingRow(domNode)) {
+          let cell = domNode.firstChild ?? null;
+          let isFirst = true;
+          while (cell) {
+            if (cell.nodeType === 1) {
+              borderCells += formatTableCell("---", isFirst);
+              isFirst = false;
+            }
+            cell = cell.nextSibling ?? null;
           }
         }
         return "\n" + content + (borderCells ? "\n" + borderCells : "");
@@ -332,6 +345,11 @@ export class MarkdownSanitizer {
         !hasAncestor(node as unknown as DomLikeNode, PRE_TAGS),
       replacement: (content, node) => {
         const domNode = node as unknown as DomLikeNode;
+        if (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(content)) {
+          return this.htmlToMarkdownProcessor.escape(
+            content.replace(LINE_SEPARATOR_RE, " "),
+          );
+        }
         return formatInlineCode(
           content,
           isInsideHeadedTableCell(domNode),
@@ -348,10 +366,15 @@ export class MarkdownSanitizer {
       replacement: (_content, node, options) => {
         const domNode = node as unknown as DomLikeNode;
         const code = domNode.textContent ?? "";
-        if (isInsideHeadedTableCell(domNode)) {
+        if (!canUseFencedCodeBlock(domNode)) {
+          if (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(code)) {
+            return this.htmlToMarkdownProcessor.escape(
+              code.replace(LINE_SEPARATOR_RE, " "),
+            );
+          }
           return formatInlineCode(
             code,
-            true,
+            isInsideHeadedTableCell(domNode),
             this.codeOpenMark,
             this.codeCloseMark,
           );
@@ -371,12 +394,12 @@ export class MarkdownSanitizer {
 
     // Initialize URL normalizer
     this.urlNormalizer = new UrlNormalizer({
-      allowedLinkPrefixes: options.allowedLinkPrefixes,
-      allowedImagePrefixes: options.allowedImagePrefixes,
-      defaultOrigin: options.defaultOrigin,
-      defaultLinkOrigin: options.defaultLinkOrigin,
-      defaultImageOrigin: options.defaultImageOrigin,
-      urlMaxLength: options.urlMaxLength,
+      allowedLinkPrefixes: this.options.allowedLinkPrefixes,
+      allowedImagePrefixes: this.options.allowedImagePrefixes,
+      defaultOrigin: this.options.defaultOrigin,
+      defaultLinkOrigin: this.options.defaultLinkOrigin,
+      defaultImageOrigin: this.options.defaultImageOrigin,
+      urlMaxLength: this.options.urlMaxLength,
     });
 
     // Initialize HTML sanitizer
@@ -384,11 +407,35 @@ export class MarkdownSanitizer {
   }
 
   sanitize(markdown: string): string {
+    if (typeof markdown !== "string") {
+      return "";
+    }
+
     // DoS protection: limit input size
-    const maxLength = this.options.maxMarkdownLength ?? 100000;
+    const rawMaxLength = this.options.maxMarkdownLength;
+    if (
+      rawMaxLength !== undefined &&
+      Number.isFinite(rawMaxLength) &&
+      rawMaxLength > 0 &&
+      rawMaxLength < 1
+    ) {
+      return "";
+    }
+    const maxLength =
+      rawMaxLength === undefined ||
+      !Number.isFinite(rawMaxLength) ||
+      rawMaxLength < 0
+        ? 100000
+        : Math.floor(rawMaxLength);
     if (maxLength > 0 && markdown.length > maxLength) {
-      // Truncate instead of throwing
-      markdown = markdown.substring(0, maxLength);
+      // Truncate without splitting a UTF-16 surrogate pair
+      let cut = maxLength;
+      const prev = markdown.charCodeAt(cut - 1);
+      const next = markdown.charCodeAt(cut);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        cut -= 1;
+      }
+      markdown = markdown.substring(0, cut);
     }
 
     try {
@@ -411,12 +458,20 @@ export class MarkdownSanitizer {
       );
       this.codeOpenMark = openMark;
       this.codeCloseMark = closeMark;
+      this.hasCodeInDoc = hasInlineCodeInDom(
+        sanitizedDom as unknown as DomLikeNode,
+      );
+      this.escapeEmphasisInText = Boolean(
+        !this.options.sanitizeForCommonmark && this.hasCodeInDoc,
+      );
       let result: string;
       try {
         result = this.htmlToMarkdownProcessor.turndown(sanitizedDom);
       } finally {
         this.codeOpenMark = "";
         this.codeCloseMark = "";
+        this.hasCodeInDoc = false;
+        this.escapeEmphasisInText = false;
       }
 
       result = enforceInlineCodeBoundaries(result, openMark, closeMark);
