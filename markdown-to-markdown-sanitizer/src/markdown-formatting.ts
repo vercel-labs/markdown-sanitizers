@@ -1,0 +1,407 @@
+import type { DomLikeNode } from "./dom-helpers.js";
+
+const BLOCK_DESCENDANT_TAGS = new Set([
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "TD",
+  "TH",
+  "PRE",
+  "BLOCKQUOTE",
+  "UL",
+  "OL",
+  "LI",
+  "HR",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "P",
+  "DIV",
+  "DL",
+  "DT",
+  "DD",
+]);
+
+export function hasBlockDescendant(
+  node: DomLikeNode | null | undefined,
+): boolean {
+  if (!node || !node.childNodes) {
+    return false;
+  }
+  for (let i = 0; i < node.childNodes.length; i++) {
+    const child = node.childNodes[i];
+    if (child.nodeType !== 1) continue;
+    if (
+      BLOCK_DESCENDANT_TAGS.has(child.nodeName) ||
+      hasBlockDescendant(child)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const STARTS_WITH_WORD_RE = /^[\p{L}\p{N}]/u;
+const ENDS_WITH_WORD_RE = /[\p{L}\p{N}]$/u;
+const STARTS_WITH_FLANKING_WORD_RE =
+  /^[^\s!"#$%&'()*+,\-./:;<=>?@[\\\]^`{|}~]/u;
+const ENDS_WITH_FLANKING_WORD_RE =
+  /[^\s!"#$%&'()*+,\-./:;<=>?@[\\\]^`{|}~]$/u;
+const INLINE_FORMAT_ANCESTOR_TAGS = new Set([
+  "EM",
+  "I",
+  "STRONG",
+  "B",
+  "DEL",
+  "S",
+  "STRIKE",
+  "A",
+]);
+const DELIMITER_FLANKING_ANCESTOR_TAGS = new Set([
+  "EM",
+  "I",
+  "STRONG",
+  "B",
+  "DEL",
+  "S",
+  "STRIKE",
+]);
+
+export function hasImmediatePreceder(node: DomLikeNode): boolean {
+  let cur: DomLikeNode | null = node;
+  while (cur) {
+    let prev = cur.previousSibling ?? null;
+    while (prev) {
+      if (prev.nodeType === 3) {
+        const val = prev.nodeValue ?? "";
+        if (val.length > 0) {
+          return ENDS_WITH_FLANKING_WORD_RE.test(val);
+        }
+      } else if (prev.nodeType === 1) {
+        if (BLOCK_DESCENDANT_TAGS.has(prev.nodeName) || prev.nodeName === "BR") {
+          return false;
+        }
+        if (
+          prev.nodeName === "CODE" ||
+          prev.nodeName === "IMG" ||
+          INLINE_FORMAT_ANCESTOR_TAGS.has(prev.nodeName)
+        ) {
+          return true;
+        }
+        const txt = prev.textContent ?? "";
+        if (txt.length > 0) {
+          return !/\s$/.test(txt);
+        }
+      }
+      prev = prev.previousSibling ?? null;
+    }
+    const parent: DomLikeNode | null = cur.parentNode ?? null;
+    if (!parent || !DELIMITER_FLANKING_ANCESTOR_TAGS.has(parent.nodeName)) {
+      return false;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+export function hasImmediateFollower(node: DomLikeNode): boolean {
+  let cur: DomLikeNode | null = node;
+  while (cur) {
+    let next = cur.nextSibling ?? null;
+    while (next) {
+      if (next.nodeType === 3) {
+        const val = next.nodeValue ?? "";
+        if (val.length > 0) {
+          return STARTS_WITH_FLANKING_WORD_RE.test(val);
+        }
+      } else if (next.nodeType === 1) {
+        if (BLOCK_DESCENDANT_TAGS.has(next.nodeName) || next.nodeName === "BR") {
+          return false;
+        }
+        if (
+          next.nodeName === "CODE" ||
+          next.nodeName === "IMG" ||
+          INLINE_FORMAT_ANCESTOR_TAGS.has(next.nodeName)
+        ) {
+          return true;
+        }
+        const txt = next.textContent ?? "";
+        if (txt.length > 0) {
+          return !/^\s/.test(txt);
+        }
+      }
+      next = next.nextSibling ?? null;
+    }
+    const parent: DomLikeNode | null = cur.parentNode ?? null;
+    if (!parent || !DELIMITER_FLANKING_ANCESTOR_TAGS.has(parent.nodeName)) {
+      return false;
+    }
+    cur = parent;
+  }
+  return false;
+}
+
+export function wrapInlineDelimiterSafely(
+  safeContent: string,
+  delimiter: string,
+  node: DomLikeNode,
+  hasCodeInDoc: boolean,
+  codeOpenMark: string,
+  codeCloseMark: string,
+): string {
+  if (!hasCodeInDoc) {
+    return delimiter + safeContent + delimiter;
+  }
+  let stripped = safeContent;
+  if (codeOpenMark && stripped.startsWith(codeOpenMark)) {
+    stripped = stripped.slice(codeOpenMark.length);
+  }
+  if (codeCloseMark && stripped.endsWith(codeCloseMark)) {
+    stripped = stripped.slice(0, -codeCloseMark.length);
+  }
+  const startsWithPunct =
+    stripped.length > 0 && !STARTS_WITH_WORD_RE.test(stripped);
+  const endsWithPunct =
+    stripped.length > 0 && !ENDS_WITH_WORD_RE.test(stripped);
+  const needsLeadingSpace = startsWithPunct && hasImmediatePreceder(node);
+  const needsTrailingSpace = endsWithPunct && hasImmediateFollower(node);
+  if (!needsLeadingSpace && !needsTrailingSpace) {
+    return delimiter + safeContent + delimiter;
+  }
+  const parentName = node.parentNode?.nodeName ?? "";
+  if (DELIMITER_FLANKING_ANCESTOR_TAGS.has(parentName)) {
+    return safeContent;
+  }
+  const leadingSpace = needsLeadingSpace ? " " : "";
+  const trailingSpace = needsTrailingSpace ? " " : "";
+  return leadingSpace + delimiter + safeContent + delimiter + trailingSpace;
+}
+
+export function escapePipesForTableCell(text: string): string {
+  // Ensure pipes inside table cells are escaped
+  return text.replace(/(\\*)\|/g, (_match, slashes: string) =>
+    slashes.length % 2 === 0 ? `${slashes}\\|` : `${slashes}|`,
+  );
+}
+
+// eslint-disable-next-line no-control-regex
+export const LINE_SEPARATOR_RE = /\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029]/g;
+// eslint-disable-next-line no-control-regex
+export const HAS_LINE_SEPARATOR_RE = /[\r\n\u000B\u000C\u0085\u2028\u2029]/;
+export const INLINE_LINK_LINE_SEPARATOR_RE =
+  // eslint-disable-next-line no-control-regex
+  /\s*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])+\s*/g;
+export const BLANK_LINE_RE =
+  // eslint-disable-next-line no-control-regex
+  /[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029]))+/gu;
+export const EDGE_LINE_BREAK_RE =
+  // eslint-disable-next-line no-control-regex
+  /^(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])[ \t\p{Zs}]*)+|(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])[ \t\p{Zs}]*)+$/gu;
+export const EDGE_HORIZONTAL_WS_RE = /^[\s\u0085\p{Zs}]+|[\s\u0085\p{Zs}]+$/gu;
+export const HAS_MARKDOWN_SYNTAX_CHAR_RE =
+  /[\<\>\&\"\'\[\]\:\=\/\!\(\)\\\@\.\`\~\|]/;
+export const MARKDOWN_SYNTAX_CHAR_RE =
+  /[\<\>\&\"\'\[\]\:\=\/\!\(\)\\\@\.\`\~\|]/g;
+
+export function isFirstElementSibling(node: DomLikeNode): boolean {
+  let prev = node.previousSibling ?? null;
+  while (prev) {
+    if (prev.nodeType === 1) {
+      return false;
+    }
+    prev = prev.previousSibling ?? null;
+  }
+  return true;
+}
+
+export function formatTableCell(content: string, isFirst: boolean): string {
+  const prefix = isFirst ? "| " : " ";
+  const safeContent = escapePipesForTableCell(
+    content.replace(LINE_SEPARATOR_RE, " ").trim(),
+  );
+  return prefix + safeContent + " |";
+}
+
+function escapeRegex(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function pickInlineCodeMarkers(source: string): [string, string] {
+  let openMark = "\uE000";
+  let closeMark = "\uE001";
+  let counter = 0;
+  while (source.includes(openMark) || source.includes(closeMark)) {
+    counter++;
+    openMark = `\uE000${counter}\uE002`;
+    closeMark = `\uE001${counter}\uE002`;
+  }
+  return [openMark, closeMark];
+}
+
+export function enforceInlineCodeBoundaries(
+  markdown: string,
+  openMark: string,
+  closeMark: string,
+): string {
+  const openRe = escapeRegex(openMark);
+  const closeRe = escapeRegex(closeMark);
+  let out = markdown;
+  // Separate adjacent inline code spans in the emitted stream
+  out = out.replace(new RegExp(`${closeRe}${openRe}`, "g"), " ");
+  // Separate literal backticks adjacent to inline code spans
+  out = out.replace(new RegExp("`" + openRe, "g"), "` ");
+  out = out.replace(new RegExp(closeRe + "`", "g"), " `");
+  // Separate any trailing backslash immediately before an inline code span
+  // (some renderers treat even backslash runs before "`" as escaping the "`")
+  out = out.replace(new RegExp("\\\\" + openRe, "g"), "\\ ");
+  // Separate adjacent unescaped strikethrough markers before an inline code span (e.g. ~a~~`b`~ -> ~a~ ~`b`~),
+  // without splitting a backslash-escaped \~ from a following closing ~.
+  out = out.replace(
+    new RegExp(`~(~+${openRe})`, "g"),
+    (match, rest: string, offset: number, source: string) => {
+      let backslashes = 0;
+      for (let i = offset - 1; i >= 0 && source[i] === "\\"; i--) {
+        backslashes++;
+      }
+      if (backslashes % 2 === 1) {
+        return match;
+      }
+      return `~ ${rest}`;
+    },
+  );
+  // Remove remaining boundary markers
+  out = out.replace(new RegExp(`${openRe}|${closeRe}`, "g"), "");
+  return out;
+}
+
+export function formatInlineCode(
+  content: string,
+  inTableCell: boolean,
+  openMark = "",
+  closeMark = "",
+): string {
+  if (!content) return "";
+  let code = content.replace(LINE_SEPARATOR_RE, " ");
+  if (inTableCell) {
+    code = escapePipesForTableCell(code);
+  }
+  const extraSpace = /^`|^ .*?[^ ].* $|`$|\\$/.test(code) ? " " : "";
+  // Choose a delimiter longer than any backtick run in the content
+  let maxBackticks = 0;
+  const backtickRegex = /`+/g;
+  let match: RegExpExecArray | null;
+  while ((match = backtickRegex.exec(code))) {
+    if (match[0].length > maxBackticks) {
+      maxBackticks = match[0].length;
+    }
+  }
+  const delimiter = "`".repeat(maxBackticks + 1);
+  return (
+    openMark +
+    delimiter +
+    extraSpace +
+    code +
+    extraSpace +
+    delimiter +
+    closeMark
+  );
+}
+
+export function formatFencedCodeBlock(
+  code: string,
+  language: string,
+  fenceOption: string,
+): string {
+  const normalizedCode = code.replace(LINE_SEPARATOR_RE, "\n");
+  const fenceChar = (fenceOption || "```").charAt(0);
+  const escapedFenceChar = fenceChar.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let fenceSize = Math.max(3, (fenceOption || "```").length);
+  const fenceInCodeRegex = new RegExp(`${escapedFenceChar}{3,}`, "g");
+
+  let match: RegExpExecArray | null;
+  while ((match = fenceInCodeRegex.exec(normalizedCode))) {
+    if (match[0].length >= fenceSize) {
+      fenceSize = match[0].length + 1;
+    }
+  }
+
+  const fence = fenceChar.repeat(fenceSize);
+  return (
+    "\n\n" +
+    fence +
+    language +
+    "\n" +
+    normalizedCode.replace(/\n$/, "") +
+    "\n" +
+    fence +
+    "\n\n"
+  );
+}
+
+function hasOddTrailingBackslashes(str: string): boolean {
+  let count = 0;
+  for (let i = str.length - 1; i >= 0 && str[i] === "\\"; i--) {
+    count++;
+  }
+  return count % 2 === 1;
+}
+
+export function guardTrailingBackslash(content: string): string {
+  return hasOddTrailingBackslashes(content) ? content + "\\" : content;
+}
+
+export function commonmarkEscape(str: string): string {
+  if (typeof str !== "string") {
+    return "";
+  }
+  const markdownSyntaxCharacters = "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+  // From the CommonMark spec 0.31.2 section 2.4:
+  // Any ASCII punctuation character may be backslash-escaped.
+  // Backslashes before other characters are treated as literal backslashes.
+  // If a backslash is itself escaped, the following character is not escaped.
+
+  let result = "";
+  let i = 0;
+
+  while (i < str.length) {
+    const char = str[i];
+
+    if (char === "\\") {
+      // Check if this is an escaped backslash (\\)
+      if (i + 1 < str.length && str[i + 1] === "\\") {
+        // This is an escaped backslash - keep both backslashes
+        result += "\\\\";
+        i += 2;
+        continue;
+      }
+
+      // Check if the next character is escapable (a punctuation character)
+      if (i + 1 < str.length && markdownSyntaxCharacters.includes(str[i + 1])) {
+        // Valid escape sequence - keep the backslash and the character as is
+        result += str[i] + str[i + 1];
+        i += 2;
+        continue;
+      }
+
+      // Backslash before non-escapable character - treat backslash as literal
+      // Don't escape it, just add it as is
+      result += char;
+      i++;
+    } else if (markdownSyntaxCharacters.includes(char)) {
+      // Escape special markdown characters
+      result += "\\" + char;
+      i++;
+    } else {
+      // Regular character
+      result += char;
+      i++;
+    }
+  }
+
+  return result;
+}

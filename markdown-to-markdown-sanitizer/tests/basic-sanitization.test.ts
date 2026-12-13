@@ -36,9 +36,9 @@ describe("Basic Markdown Sanitization", () => {
       // Hash-only URLs are allowed because they're just in-page navigation, not executable code
       const input = "[Click me](#javascript:alert('xss'))";
       const result = sanitize(input);
-      // Hash fragments are preserved as-is since they're safe fragment identifiers
-      // Parentheses are markdown-escaped rather than URL-encoded
-      expect(result).toBe("[Click me](#javascript:alert\\('xss'\\))\n");
+      // Hash fragments are preserved as safe fragment identifiers with
+      // parentheses and quotes percent-encoded to prevent parser breakout
+      expect(result).toBe("[Click me](#javascript:alert%28%27xss%27%29)\n");
     });
 
     test("safely handles hash fragments with data: pattern", () => {
@@ -46,8 +46,8 @@ describe("Basic Markdown Sanitization", () => {
       // Hash-only URLs starting with # are preserved as safe in-page navigation
       const input = "[Click me](#data:text/html,<script>alert('xss')</script>)";
       const result = sanitize(input);
-      // Parentheses are markdown-escaped rather than URL-encoded
-      expect(result).toBe("[Click me](#data:text/html,%3Cscript%3Ealert\\('xss'\\)%3C/script%3E)\n");
+      // Parentheses and quotes are percent-encoded to prevent parser breakout
+      expect(result).toBe("[Click me](#data:text/html,%3Cscript%3Ealert%28%27xss%27%29%3C/script%3E)\n");
     });
 
     test("allows trusted links", () => {

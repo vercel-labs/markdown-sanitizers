@@ -149,8 +149,8 @@ describe("HardenedMarkdown", () => {
       );
 
       const link = screen.getByRole("link");
-      // Protocol-relative URLs become relative paths when input was relative
-      expect(link).toHaveAttribute("href", "/resource");
+      // Protocol-relative URLs resolve against defaultOrigin's scheme and preserve the target host
+      expect(link).toHaveAttribute("href", "https://cdn.example.com/resource");
     });
 
     it("normalizes URLs to prevent bypasses", () => {
@@ -1099,7 +1099,7 @@ This has [allowed link](https://github.com/repo) and [blocked link](https://bad.
 
       expect(screen.getByRole("link")).toHaveAttribute(
         "href",
-        "/protocol-relative",
+        "https://example.com/protocol-relative",
       );
     });
 

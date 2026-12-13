@@ -274,7 +274,7 @@ describe("rehype-harden", () => {
 
       const link = findElement(tree, "a");
       expect(link).not.toBeNull();
-      expect(link!.properties.href).toBe("/resource");
+      expect(link!.properties.href).toBe("https://cdn.example.com/resource");
     });
 
     it("normalizes URLs to prevent bypasses", async () => {
@@ -1167,7 +1167,7 @@ describe("Wildcard prefix support", () => {
 
     const link = findElement(tree, "a");
     expect(link).not.toBeNull();
-    expect(link!.properties.href).toBe("/protocol-relative");
+    expect(link!.properties.href).toBe("https://example.com/protocol-relative");
   });
 
   it("wildcard allows URLs that can be resolved with defaultOrigin", async () => {
