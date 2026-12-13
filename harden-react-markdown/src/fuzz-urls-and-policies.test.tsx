@@ -2673,5 +2673,48 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
       expect(domContainer.querySelector("img")?.getAttribute("src") ?? null).toBeNull();
       unmount();
     });
+
+    it("preserves safe document-relative URLs in wildcard mode without defaultOrigin across SSR and client DOM", () => {
+      const wildcardOpts = {
+        allowedLinkPrefixes: ["*"],
+        allowedImagePrefixes: ["*"],
+      };
+      const md = [
+        "[Guide](docs/guide.md)",
+        "[Rel](./a.md)",
+        "[Up](../b/c.md)",
+        "[Query](?q=1)",
+        "[Canon](docs/a^b.md)",
+        "![Pic](docs/pic.png)",
+        "[Bad](docs/guide.md#:~:text=x)",
+        "[Net](//evil.example/x)",
+      ].join(" ");
+
+      const { html: ssrHtml, container: ssrContainer } = renderToDom(wildcardOpts, md);
+      const { container: domContainer, unmount } = render(
+        <HardenedReactMarkdown {...wildcardOpts}>{md}</HardenedReactMarkdown>,
+      );
+
+      for (const [root, html] of [
+        [ssrContainer, ssrHtml],
+        [domContainer, domContainer.innerHTML],
+      ] as const) {
+        const hrefs = Array.from(root.querySelectorAll("a")).map((a) =>
+          a.getAttribute("href"),
+        );
+        expect(hrefs).toEqual([
+          "docs/guide.md",
+          "./a.md",
+          "../b/c.md",
+          "?q=1",
+          "docs/a%5Eb.md",
+        ]);
+        expect(root.querySelector("img")?.getAttribute("src")).toBe("docs/pic.png");
+        expect(html).toContain("Bad [blocked]");
+        expect(html).toContain("Net [blocked]");
+        expect(hrefs.some((h) => h?.includes("evil.example") || h?.includes(":~:text="))).toBe(false);
+      }
+      unmount();
+    });
   });
 });
