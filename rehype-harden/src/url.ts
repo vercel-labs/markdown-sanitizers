@@ -122,9 +122,9 @@ function parseUrl(url: unknown, defaultOrigin: string): URL | null {
         return null;
       }
     }
-    // For path-relative URLs without defaultOrigin, use a dummy base to parse them
-    // This allows wildcard "*" to work with relative URLs
-    if (isPathRelativeUrl(trimmed)) {
+    // For root-relative URLs without defaultOrigin, use a dummy base to parse them.
+    // Document-relative URLs (./, ../, bare) are handled strictly by keepAsWritten.
+    if (trimmed.startsWith("/") && !NETWORK_PATH_PREFIX_RE.test(trimmed)) {
       try {
         return rejectUnsafeHost(new URL(trimmed, "http://example.com"));
       } catch {
@@ -810,6 +810,12 @@ export function transformUrl(
   }
 
   if (keepAsWritten) {
+    // Validate raw trimmed string before returning it un-resolved, since
+    // `new URL(trimmed, base)` resolves `..` and can pop segments containing
+    // percent-encoded control/bidi/format characters (e.g. `a/%00/../b`).
+    if (hasControlChars(trimmed)) {
+      return null;
+    }
     const qIdx = trimmed.indexOf("?");
     const hIdx = trimmed.indexOf("#");
     const pathEnd =
@@ -949,14 +955,23 @@ export function sanitizeSrcSet(
       },
     );
     if (transformed !== null) {
-      // Percent-encode trailing commas so WHATWG srcset parsing never strips them or
+      // Percent-encode leading and trailing commas so WHATWG srcset parsing never
+      // strips them, reinterprets a smuggled remainder (e.g. `,//evil.com`), or
       // turns following descriptors into relative URLs on re-parse
+      let start = 0;
+      while (start < transformed.length && transformed.charCodeAt(start) === 44) {
+        start++;
+      }
       let end = transformed.length;
-      while (end > 0 && transformed.charCodeAt(end - 1) === 44) end--;
+      while (end > start && transformed.charCodeAt(end - 1) === 44) {
+        end--;
+      }
       const safeUrl =
-        end === transformed.length
+        start === 0 && end === transformed.length
           ? transformed
-          : transformed.slice(0, end) + "%2C".repeat(transformed.length - end);
+          : "%2C".repeat(start) +
+            transformed.slice(start, end) +
+            "%2C".repeat(transformed.length - end);
       if (descriptor && SRCSET_DESCRIPTOR_RE.test(descriptor)) {
         sanitizedCandidates.push(`${safeUrl} ${descriptor}`);
       } else {

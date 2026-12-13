@@ -492,7 +492,11 @@ export function normalizeAllowedProtocols(protocols: string[] = []): Set<string>
   return out;
 }
 
-export function parseOracleUrl(url: string, defaultOrigin: string): URL | null {
+export function parseOracleUrl(
+  url: string,
+  defaultOrigin: string,
+  allowDocumentRelative = true,
+): URL | null {
   try {
     return new URL(url);
   } catch {
@@ -507,20 +511,23 @@ export function parseOracleUrl(url: string, defaultOrigin: string): URL | null {
         return null;
       }
     }
-    if (url.startsWith("/") || url.startsWith("./") || url.startsWith("../")) {
+    if (url.startsWith("/")) {
       try {
         return new URL(url, "http://example.com");
       } catch {
         return null;
       }
     }
-    // Document-relative references (e.g. `docs/guide.md`, `?q=1`) are preserved
-    // without defaultOrigin; they must stay on the page's own origin and hold no
-    // delimiter characters that downstream sinks could parse differently.
+    // Document-relative references (e.g. `docs/guide.md`, `./a.md`, `?q=1`) are
+    // preserved without defaultOrigin; they must stay on the page's own origin
+    // and hold no control/delimiter characters or lone surrogates.
     if (
+      allowDocumentRelative &&
       !url.startsWith("#") &&
       !/^[^/?#]*:/.test(url) &&
-      !/[\s"'`\\<>]/.test(url)
+      !/[\s"'`\\<>]/.test(url) &&
+      !/[\u0000-\u001f\u007f-\u009f]/.test(url) &&
+      url.isWellFormed()
     ) {
       try {
         const parsed = new URL(url, "http://example.com/dir/");
@@ -545,7 +552,7 @@ export function oraclePrefixMatches(
     if (typeof prefix !== "string") continue;
     const trimmed = prefix.trim();
     if (!trimmed || trimmed === "." || trimmed === "..") continue;
-    const parsedPrefix = parseOracleUrl(trimmed, defaultOrigin);
+    const parsedPrefix = parseOracleUrl(trimmed, defaultOrigin, false);
     if (!parsedPrefix) continue;
     if (parsedPrefix.protocol !== "http:" && parsedPrefix.protocol !== "https:") continue;
     if (parsedPrefix.origin !== parsedUrl.origin) continue;
@@ -658,10 +665,25 @@ export function assertUrlAllowed(
     `${context}: ${tagName}[${attrLower}] survived with empty/whitespace URL`,
   ).toBeGreaterThan(0);
 
-  // Never allow network-path prefix in output
+  // Never allow network-path prefix, lone surrogates, or Scroll-to-Text-Fragment directives in output
   expect(
     /^[\\/]{2}/.test(str),
     `${context}: ${tagName}[${attrLower}]=${JSON.stringify(str)} starts with network-path prefix`,
+  ).toBe(false);
+  expect(
+    str.isWellFormed(),
+    `${context}: ${tagName}[${attrLower}]=${JSON.stringify(str)} contains lone UTF-16 surrogate`,
+  ).toBe(true);
+  const hashIdx = str.indexOf("#");
+  if (hashIdx !== -1) {
+    expect(
+      /(?::|%3a)(?:~|%7e)(?::|%3a)/i.test(str.slice(hashIdx)),
+      `${context}: ${tagName}[${attrLower}]=${JSON.stringify(str)} contains STTF directive`,
+    ).toBe(false);
+  }
+  expect(
+    /(?:%0[0-9a-f]|%1[0-9a-f]|%7f|%c2%[89][0-9a-f]|%e2%80%(?:a[89a-e]|8[ef])|%ef%bb%bf)/i.test(str),
+    `${context}: ${tagName}[${attrLower}]=${JSON.stringify(str)} contains percent-encoded control/bidi/BOM bytes`,
   ).toBe(false);
 
   // Hash-only allowed on non-image, non-httpOnly link attributes, or safe SVG #fragment on SVG resource tags
@@ -759,10 +781,20 @@ export function assertUrlAllowed(
     return;
   }
 
-  // HTTP(S): no encoded dot-dot traversal
+  // HTTP(S): no encoded dot-dot traversal (on both resolved pathname and raw path)
   expect(
     ENCODED_TRAVERSAL_RE.test(parsedUrl.pathname),
     `${context}: encoded traversal ${JSON.stringify(str)} survived on ${tagName}[${attrLower}]`,
+  ).toBe(false);
+  const rawPathEnd = Math.min(
+    str.includes("?") ? str.indexOf("?") : str.length,
+    hashIdx === -1 ? str.length : hashIdx,
+  );
+  expect(
+    /(?:^|\/|%2f|%5c)(?:%2e(?:\.|%2e)|\.%2e)(?:\/|%2f|%5c|$)|(?:^|\/|%2f|%5c)\.\.(?:%2f|%5c)|(?:%2f|%5c)\.\.(?:\/|%2f|%5c|$)/i.test(
+      str.slice(0, rawPathEnd),
+    ),
+    `${context}: raw percent-encoded dot-dot traversal ${JSON.stringify(str)} survived on ${tagName}[${attrLower}]`,
   ).toBe(false);
 
   // HTTP(S): must match allowed prefixes

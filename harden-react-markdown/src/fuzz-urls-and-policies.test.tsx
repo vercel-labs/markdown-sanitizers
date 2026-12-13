@@ -2715,6 +2715,16 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         expect(hrefs.some((h) => h?.includes("evil.example") || h?.includes(":~:text="))).toBe(false);
       }
       unmount();
+
+      // Unicode-whitespace + leading-comma srcset smuggling cannot leak raw //user:pass@evil.example
+      const rawSrcsetMd = `<img src="docs/pic.png" srcset="\u00a0,//user:pass@evil.example/x.png 2x" />`;
+      const { html: rawSsrHtml } = renderToDom(
+        { ...wildcardOpts, rehypePlugins: [rehypeRaw] },
+        rawSrcsetMd,
+      );
+      expect(rawSsrHtml).not.toContain('imageSrcSet="//');
+      expect(rawSsrHtml).not.toContain('srcSet="//');
+      expect(rawSsrHtml).not.toContain('srcset="//');
     });
   });
 });

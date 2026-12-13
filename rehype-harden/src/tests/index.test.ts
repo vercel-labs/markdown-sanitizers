@@ -1128,6 +1128,21 @@ describe("Wildcard prefix support", () => {
     "docs/%2e%2e/secret",
     "docs/%00a.md",
     "docs/%e2%80%aeb.md",
+    "%00/..",
+    "a/%00/../b",
+    "a/%e2%80%ae/../b",
+    "a/%0d%0a/../b",
+    "a/%7f/../b",
+    "a/%c2%85/../b",
+    "a/%ef%bb%bf/../b",
+    "./%2e%2e/sec\tret",
+    "./%2e%2e/a b",
+    "./a\uD800b.md",
+    "./a b.md",
+    "./a'b.md",
+    "./\\evil.com/x",
+    "../a b.md",
+    "./?q=a b",
   ])(
     "blocks unsafe document-relative input %j with wildcard and no defaultOrigin",
     (url) => {
@@ -1147,6 +1162,49 @@ describe("Wildcard prefix support", () => {
       expect(findElement(tree, "a")).toBeNull();
     },
   );
+
+  it("percent-encodes leading commas in srcset so Unicode whitespace cannot smuggle network-path or credentialed URLs", () => {
+    const cases = [
+      "\u00a0,//evil.com/x.png 2x",
+      "\u00a0,//user:pass@evil.com/x.png 2x",
+      "\u00a0,%2e%2e/secret.png 2x",
+      "\u00a0,#frag 2x",
+    ];
+    for (const srcset of cases) {
+      const tree: HastRoot = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "img",
+            properties: { src: "docs/ok.png", srcSet: srcset },
+            children: [],
+          },
+        ],
+      };
+      harden({ allowedImagePrefixes: ["*"] })(tree);
+      const img = findElement(tree, "img");
+      const out = img?.properties.srcSet as string | undefined;
+      if (out !== undefined) {
+        expect(out.startsWith(",")).toBe(false);
+        expect(out.startsWith("%2C")).toBe(true);
+        // 2-pass idempotent
+        const tree2: HastRoot = {
+          type: "root",
+          children: [
+            {
+              type: "element",
+              tagName: "img",
+              properties: { src: "docs/ok.png", srcSet: out },
+              children: [],
+            },
+          ],
+        };
+        harden({ allowedImagePrefixes: ["*"] })(tree2);
+        expect(findElement(tree2, "img")?.properties.srcSet).toBe(out);
+      }
+    }
+  });
 
   it("still blocks fragment-only image URLs with wildcard and no defaultOrigin", async () => {
     const tree = await processMarkdown("![Img](#x)", {
