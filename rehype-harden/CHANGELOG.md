@@ -1,5 +1,11 @@
 # rehype-harden
 
+## 1.1.12
+
+### Patch Changes
+
+- 3e8cf9e: Preserve safe document-relative URLs (such as `docs/guide.md`, `a.md#heading`, `?q=1`, `./a.md`, and `../b/c.md`) relative to the current page when wildcard prefixes are enabled without `defaultOrigin`.
+
 ## 1.1.11
 
 ### Patch Changes

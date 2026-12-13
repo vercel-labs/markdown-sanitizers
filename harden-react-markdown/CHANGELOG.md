@@ -1,5 +1,12 @@
 # harden-react-markdown
 
+## 1.1.12
+
+### Patch Changes
+
+- Updated dependencies [3e8cf9e]
+  - rehype-harden@1.1.12
+
 ## 1.1.11
 
 ### Patch Changes
