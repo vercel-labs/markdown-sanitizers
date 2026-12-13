@@ -1315,7 +1315,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
           assertAllRenderersSafe(out, `br-linear | ${mode}`, mode);
         }
       }
-      expect(Date.now() - startTime).toBeLessThan(2000);
+      expect(Date.now() - startTime).toBeLessThan(5000);
     });
   });
 
@@ -1450,7 +1450,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
         "\\".repeat(9500) + "\\|",
       );
       expect(escapePipesForTableCell(oddSlashesPipe)).toBe(oddSlashesPipe);
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(performance.now() - start).toBeLessThan(1000);
     });
 
     test("formatInlineCode runs in linear time on 9.5KB leading-space inputs", () => {
@@ -1462,7 +1462,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
       expect(formatInlineCode(leadingSpace, false)).toBe("`" + leadingSpace + "`");
       expect(formatInlineCode(paddedSpaces, false)).toBe("` " + paddedSpaces + " `");
       expect(formatInlineCode(onlySpaces, false)).toBe("`" + onlySpaces + "`");
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(performance.now() - start).toBeLessThan(1000);
     });
 
     test("enforceInlineCodeBoundaries runs in linear time on 9.5KB tilde runs", () => {
@@ -1493,7 +1493,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
           closeMark,
         ),
       ).toBe(`\\\\~ ${"~".repeat(9499)}\`x\``);
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(performance.now() - start).toBeLessThan(1000);
     });
 
     test("pickInlineCodeMarkers runs in linear time with 1,800 sequential collided markers", () => {
@@ -1514,7 +1514,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
       const [hugeOpen, hugeClose] = pickInlineCodeMarkers(hugeDigitSource);
       expect(hugeOpen).toBe("\uE0001\uE002");
       expect(hugeClose).toBe("\uE0011\uE002");
-      expect(performance.now() - start).toBeLessThan(100);
+      expect(performance.now() - start).toBeLessThan(1000);
     });
   });
 

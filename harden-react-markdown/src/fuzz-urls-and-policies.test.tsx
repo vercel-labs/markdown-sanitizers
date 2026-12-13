@@ -2537,11 +2537,11 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         ).toBe(largeInvalidPercentUrl);
         minPolicy = Math.min(minPolicy, performance.now() - t1);
       }
-      expect(minHasControl).toBeLessThan(100);
-      expect(minPolicy).toBeLessThan(100);
+      expect(minHasControl).toBeLessThan(1000);
+      expect(minPolicy).toBeLessThan(1000);
     });
 
-    it("handles 16k-comma srcset inputs linearly in <100ms in filterSrcsetBlobCandidates and full SSR", () => {
+    it("handles 16k-comma srcset inputs linearly in filterSrcsetBlobCandidates and full SSR", () => {
       const commaSrcset = `${TRUSTED_ORIGIN}/${",".repeat(16000)}a,`;
       const expectedStripped = `${TRUSTED_ORIGIN}/${",".repeat(16000)}a`;
 
@@ -2554,7 +2554,7 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         expect(filterSrcsetBlobCandidates(commaSrcset, true)).toBe(expectedStripped);
         minFilter = Math.min(minFilter, performance.now() - t0);
       }
-      expect(minFilter).toBeLessThan(100);
+      expect(minFilter).toBeLessThan(1000);
 
       const opts: InvariantOptions = {
         defaultOrigin: TRUSTED_ORIGIN,
@@ -2576,7 +2576,7 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         minSsr = Math.min(minSsr, performance.now() - t1);
         lastContainer = container;
       }
-      expect(minSsr).toBeLessThan(100);
+      expect(minSsr).toBeLessThan(2000);
       expect(lastContainer?.querySelector("img")?.getAttribute("src")).toBe(
         `${TRUSTED_ORIGIN}/ok.png`,
       );

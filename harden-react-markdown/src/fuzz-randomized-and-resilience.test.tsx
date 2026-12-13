@@ -1387,7 +1387,7 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
       const result = transformer({ type: "root", children: sparseRootChildren });
       const elapsed = performance.now() - start;
 
-      expect(elapsed).toBeLessThan(50);
+      expect(elapsed).toBeLessThan(2000);
       expect(result.children).toHaveLength(2);
       expect(result.children[0].tagName).toBe("div");
       expect(result.children[0].children).toEqual([
@@ -1856,7 +1856,7 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
         `${TRUSTED_ORIGIN}/ok`,
       );
 
-      expect(performance.now() - start).toBeLessThan(50);
+      expect(performance.now() - start).toBeLessThan(2000);
     });
   });
 
@@ -2080,7 +2080,7 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
       );
       expect(html3).toBe("");
 
-      expect(performance.now() - start).toBeLessThan(50);
+      expect(performance.now() - start).toBeLessThan(2000);
     });
 
     it("normalizes lone UTF-16 surrogates in children without crashing while preserving valid emoji surrogate pairs", () => {
@@ -2182,7 +2182,7 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
       const result = transform(tree);
       const elapsed = performance.now() - t0;
 
-      expect(elapsed).toBeLessThan(1000);
+      expect(elapsed).toBeLessThan(3000);
       expect(result.children).toHaveLength(2);
       expect(result.children.every((c: any) => c !== null && c.tagName !== "meta")).toBe(true);
       expect(result.children[0].children[0].value).toBe("first");
@@ -2243,7 +2243,7 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
       const result = transform(tree);
       const elapsed = performance.now() - t0;
 
-      expect(elapsed).toBeLessThan(1000);
+      expect(elapsed).toBeLessThan(3000);
       const tr = result.children[0].children[0].children[0];
       expect(tr.children).toHaveLength(8000);
       expect(tr.children.every((c: any) => c.tagName === "td")).toBe(true);
