@@ -1,5 +1,13 @@
 # harden-react-markdown
 
+## 1.1.10
+
+### Patch Changes
+
+- 624c381: Add structured fuzzing suites across all packages and apply defense-in-depth hardening across URL normalization, CSS/DOM/MDX sanitization, Markdown serialization, and React 19 rendering, while splitting large source and test modules into focused files.
+- Updated dependencies [624c381]
+  - rehype-harden@1.1.10
+
 ## 1.1.9
 
 ### Patch Changes
