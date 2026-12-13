@@ -327,9 +327,8 @@ export class UrlNormalizer {
       // query strings) so downstream Markdown renderers cannot decode HTML
       // character references inside emitted URLs.
       const encodeComponent = (part: string) =>
-        part.replace(
-          /[\!\(\)\[\]`\\|\^]/g,
-          (match) => `%${match.charCodeAt(0).toString(16)}`,
+        part.replace(/[\!\(\)\[\]`\\|\^]/g, (match) =>
+          match === "^" ? "%5E" : `%${match.charCodeAt(0).toString(16)}`,
         );
       let encoded: string;
       if (parsed.origin && parsed.origin !== "null") {
@@ -542,9 +541,10 @@ export class UrlNormalizer {
         }
         // Percent-encode characters that can interfere with markdown link/table/autolink/entity syntax
         const encoded = hash
-          .replace(
-            /[\\`<>\[\]()'"!\s|.@&\^]/g,
-            (match) => `%${match.charCodeAt(0).toString(16).padStart(2, "0")}`,
+          .replace(/[\\`<>\[\]()'"!\s|.@&\^]/g, (match) =>
+            match === "^"
+              ? "%5E"
+              : `%${match.charCodeAt(0).toString(16).padStart(2, "0")}`,
           )
           .replace(/\/\//g, "%2f%2f");
         if (this.enforceUrlMaxLength && encoded.length > this.urlMaxLength) {

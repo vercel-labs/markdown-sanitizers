@@ -1050,9 +1050,9 @@ describe("Structured Fuzzing: Randomized Documents, Corpus Mutations, and Public
       );
       expect(normalizer.sanitizeUrl("#section-1", "href")).toBe("#section-1");
       expect(normalizer.sanitizeUrl("https://allowed.example/ok/a^b", "href")).toBe(
-        "https://allowed.example/ok/a%5eb",
+        "https://allowed.example/ok/a%5Eb",
       );
-      expect(normalizer.sanitizeUrl("#a^b", "href")).toBe("#a%5eb");
+      expect(normalizer.sanitizeUrl("#a^b", "href")).toBe("#a%5Eb");
 
       // Zero-throw RFC 3629 UTF-8 percent-decoder runs in <5ms on 10KB invalid %ff
       const invalidPct10kb = "%ff".repeat(3400);
