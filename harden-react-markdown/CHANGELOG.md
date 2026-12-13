@@ -1,5 +1,13 @@
 # harden-react-markdown
 
+## 1.1.11
+
+### Patch Changes
+
+- f6573cd: Additional defense-in-depth hardening and expanded test coverage across URL normalization, CSS and DOM/MDX sanitization, Markdown serialization, and React 19 rendering consistency.
+- Updated dependencies [f6573cd]
+  - rehype-harden@1.1.11
+
 ## 1.1.10
 
 ### Patch Changes
