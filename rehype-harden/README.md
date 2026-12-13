@@ -58,7 +58,7 @@ const processor = unified()
 
 - The origin to resolve relative URLs against
 - Required when `allowedLinkPrefixes` or `allowedImagePrefixes` are provided (except when using wildcard `["*"]`)
-- When using wildcard `["*"]` without `defaultOrigin`, relative URLs (e.g., `/path`, `./page`) are allowed and preserved as-is
+- When using wildcard `["*"]` without `defaultOrigin`, relative URLs are allowed: `/path` stays path-absolute, and document-relative URLs (e.g., `./page`, `../page`, `docs/page.md`, `?q=1`) are preserved relative to the current page
 - Example: `"https://mysite.com"`
 
 #### `allowedLinkPrefixes?: string[]`

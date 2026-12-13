@@ -42,3 +42,6 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# Local fuzzing harnesses
+.fuzz-harness/

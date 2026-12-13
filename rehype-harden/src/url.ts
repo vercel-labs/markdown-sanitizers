@@ -122,9 +122,9 @@ function parseUrl(url: unknown, defaultOrigin: string): URL | null {
         return null;
       }
     }
-    // For path-relative URLs without defaultOrigin, use a dummy base to parse them
-    // This allows wildcard "*" to work with relative URLs
-    if (isPathRelativeUrl(trimmed)) {
+    // For root-relative URLs without defaultOrigin, use a dummy base to parse them.
+    // Document-relative URLs (./, ../, bare) are handled strictly by keepAsWritten.
+    if (trimmed.startsWith("/") && !NETWORK_PATH_PREFIX_RE.test(trimmed)) {
       try {
         return rejectUnsafeHost(new URL(trimmed, "http://example.com"));
       } catch {
@@ -141,6 +141,87 @@ function isPathRelativeUrl(url: unknown): boolean {
   if (typeof url !== "string") return false;
   if (NETWORK_PATH_PREFIX_RE.test(url)) return false;
   return url.startsWith("/") || url.startsWith("./") || url.startsWith("../");
+}
+
+const UNSAFE_DOCUMENT_RELATIVE_RE = /[\s"'`\\<>]/;
+const PERCENT_ENCODED_DOT_TRAVERSAL_RE =
+  /(?:^|\/|%2f|%5c)(?:%2e(?:\.|%2e)|\.%2e)(?:\/|%2f|%5c|$)|(?:^|\/|%2f|%5c)\.\.(?:%2f|%5c)|(?:%2f|%5c)\.\.(?:\/|%2f|%5c|$)/i;
+const DOCUMENT_RELATIVE_PATH_ENCODE_RE = /[\^|{}]/g;
+const DOCUMENT_RELATIVE_PATH_ENCODE_MAP: Record<string, string> = {
+  "^": "%5E",
+  "|": "%7C",
+  "{": "%7B",
+  "}": "%7D",
+};
+
+function hasLoneSurrogate(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return true;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether `url` is a document-relative reference (e.g. `docs/guide.md`,
+ * `./a.md`, `../b/c.md`, `a.md#heading`, `?q=1`) that is safe to preserve
+ * relative to the current page when wildcard prefixes are enabled without a
+ * `defaultOrigin`.
+ */
+function isDocumentRelativeUrl(url: string): boolean {
+  if (
+    !url ||
+    url.startsWith("/") ||
+    url.startsWith("#") ||
+    UNSAFE_DOCUMENT_RELATIVE_RE.test(url) ||
+    hasLoneSurrogate(url)
+  ) {
+    return false;
+  }
+  const sepIdx = url.search(/[/?#]/);
+  const firstSegment = sepIdx === -1 ? url : url.slice(0, sepIdx);
+  if (firstSegment.includes(":")) {
+    return false;
+  }
+  for (const base of ["http://a.invalid/x/", "http://b.invalid/x/"]) {
+    try {
+      if (new URL(url, base).origin !== new URL(base).origin) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function canonicalizeDocumentRelativeUrl(url: string): string {
+  const qIdx = url.indexOf("?");
+  const hIdx = url.indexOf("#");
+  const pathEnd =
+    qIdx === -1
+      ? hIdx === -1
+        ? url.length
+        : hIdx
+      : hIdx === -1
+        ? qIdx
+        : Math.min(qIdx, hIdx);
+  const rawPath = url.slice(0, pathEnd);
+  const safePath = rawPath.replace(
+    DOCUMENT_RELATIVE_PATH_ENCODE_RE,
+    (ch) => DOCUMENT_RELATIVE_PATH_ENCODE_MAP[ch],
+  );
+  if (safePath === rawPath) {
+    return url;
+  }
+  return `${safePath}${url.slice(pathEnd)}`;
 }
 
 /**
@@ -651,7 +732,17 @@ export function transformUrl(
     return null;
   }
 
-  const parsedUrl = parseUrl(url, defaultOrigin);
+  // Without a defaultOrigin there is no base to resolve a document-relative
+  // URL against, so wildcard mode preserves it relative to the current page
+  // after running all security checks below.
+  const keepAsWritten =
+    !defaultOrigin &&
+    allowedPrefixes.includes("*") &&
+    isDocumentRelativeUrl(trimmed);
+
+  const parsedUrl = keepAsWritten
+    ? new URL(trimmed, "http://example.com")
+    : parseUrl(url, defaultOrigin);
   if (!parsedUrl) return null;
 
   // Reject Scroll-to-Text-Fragment directives (#:~:text=...) across all URL schemes
@@ -716,6 +807,29 @@ export function transformUrl(
   // Reject percent-encoded path-separator dot-dot traversal
   if (ENCODED_TRAVERSAL_RE.test(parsedUrl.pathname)) {
     return null;
+  }
+
+  if (keepAsWritten) {
+    // Validate raw trimmed string before returning it un-resolved, since
+    // `new URL(trimmed, base)` resolves `..` and can pop segments containing
+    // percent-encoded control/bidi/format characters (e.g. `a/%00/../b`).
+    if (hasControlChars(trimmed)) {
+      return null;
+    }
+    const qIdx = trimmed.indexOf("?");
+    const hIdx = trimmed.indexOf("#");
+    const pathEnd =
+      qIdx === -1
+        ? hIdx === -1
+          ? trimmed.length
+          : hIdx
+        : hIdx === -1
+          ? qIdx
+          : Math.min(qIdx, hIdx);
+    if (PERCENT_ENCODED_DOT_TRAVERSAL_RE.test(trimmed.slice(0, pathEnd))) {
+      return null;
+    }
+    return canonicalizeDocumentRelativeUrl(trimmed);
   }
 
   // If the input is path relative, we output a path relative URL as well,
@@ -841,14 +955,23 @@ export function sanitizeSrcSet(
       },
     );
     if (transformed !== null) {
-      // Percent-encode trailing commas so WHATWG srcset parsing never strips them or
+      // Percent-encode leading and trailing commas so WHATWG srcset parsing never
+      // strips them, reinterprets a smuggled remainder (e.g. `,//evil.com`), or
       // turns following descriptors into relative URLs on re-parse
+      let start = 0;
+      while (start < transformed.length && transformed.charCodeAt(start) === 44) {
+        start++;
+      }
       let end = transformed.length;
-      while (end > 0 && transformed.charCodeAt(end - 1) === 44) end--;
+      while (end > start && transformed.charCodeAt(end - 1) === 44) {
+        end--;
+      }
       const safeUrl =
-        end === transformed.length
+        start === 0 && end === transformed.length
           ? transformed
-          : transformed.slice(0, end) + "%2C".repeat(transformed.length - end);
+          : "%2C".repeat(start) +
+            transformed.slice(start, end) +
+            "%2C".repeat(transformed.length - end);
       if (descriptor && SRCSET_DESCRIPTOR_RE.test(descriptor)) {
         sanitizedCandidates.push(`${safeUrl} ${descriptor}`);
       } else {
