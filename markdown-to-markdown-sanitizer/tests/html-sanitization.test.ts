@@ -223,9 +223,9 @@ describe("HTML Sanitization", () => {
     });
 
     test("suppresses nested and empty strikethrough tags", () => {
-      expect(sanitize("<del><del><del>text</del></del></del>")).toBe("~text~\n");
-      expect(sanitize("<del><a></a></del><del>text</del>")).toBe("~text~\n");
-      expect(sanitize("<del><img></del><del>text</del>")).toBe("~text~\n");
+      expect(sanitize("<del><del><del>text</del></del></del>")).toBe("~~text~~\n");
+      expect(sanitize("<del><a></a></del><del>text</del>")).toBe("~~text~~\n");
+      expect(sanitize("<del><img></del><del>text</del>")).toBe("~~text~~\n");
     });
 
     test("handles nested tables and adjacent pre elements inside headed tables", () => {

@@ -233,6 +233,200 @@ describe("Structured Fuzzing: Tables, Lists, HTML Parsing, and Fidelity", () => 
         }
       }
     }, 30000);
+
+    test("breaks GFM post-unescape autolink literals in CommonMark mode while staying idempotent", () => {
+      const cmSanitizer = sanitizers[1][1];
+      const autolinkCases: Array<[string, string, string]> = [
+        ["https", "https://disallowed.example/probe", "https\\:\\/\u200B\\/"],
+        ["http", "http://disallowed.example/probe", "http\\:\\/\u200B\\/"],
+        ["ftp", "ftp://disallowed.example/probe", "ftp\\:\\/\u200B\\/"],
+        ["protocol-relative", "//disallowed.example/probe", "\\/\u200B\\/"],
+        ["triple-slash", "///disallowed.example/probe", "\\/\u200B\\/\u200B\\/"],
+        ["www", "www.disallowed.example/probe", "www\u200B\\."],
+        ["www-hyphen", "www.-foo.example/probe", "www\u200B\\."],
+        ["www-underscore", "www._foo.a.example/probe", "www\u200B\\."],
+        ["www-umlaut", "www.ü.example", "www\u200B\\."],
+        ["www-cjk", "www.中文.example/probe", "www\u200B\\."],
+        ["www-double-dot", "www..example", "www\u200B\\."],
+        ["www-bare", "www.", "www\u200B\\."],
+        [
+          "split-span-www",
+          "<span>www.</span><span>disallowed.example/probe</span>",
+          "www\u200B\\.",
+        ],
+        ["email", "user@disallowed.example", "\u200B\\@disallowed"],
+        ["email-underscore", "user@_foo.example", "\u200B\\@\\_foo"],
+        ["email-hyphen", "user@-foo.example", "\u200B\\@\\-foo"],
+        ["mailto", "mailto:user@disallowed.example", "mailto\u200B\\:user\u200B\\@disallowed"],
+        ["xmpp", "xmpp:user@disallowed.example", "\u200B\\@disallowed"],
+        [
+          "em-https",
+          "<em>https://disallowed.example/probe</em>",
+          "https\\:\\/\u200B\\/",
+        ],
+        [
+          "cross-node-del-https",
+          "https:/<del>/disallowed.example/probe`x`</del>",
+          "https\\:\\/\u200B\\/",
+        ],
+        [
+          "cross-node-del-www",
+          "www<del>.disallowed.example/probe`x`</del>",
+          "www\u200B\\.",
+        ],
+        [
+          "cross-node-strong-em-www",
+          "<strong>www<em>.disallowed.example/probe</em></strong> `x`",
+          "www\u200B\\.",
+        ],
+        [
+          "cross-node-span-https",
+          "<span>https:/</span><span>/disallowed.example/probe</span>",
+          "https\\:\\/\u200B\\/",
+        ],
+        [
+          "cross-node-del-mailto",
+          "mailto<del>:user@disallowed.example`x`</del>",
+          "mailto\u200B\\:user\u200B\\@disallowed",
+        ],
+      ];
+
+      for (const [name, input, expectedFragment] of autolinkCases) {
+        const pass1 = cmSanitizer.sanitize(input);
+        expect(pass1, `gfm-autolink-p1 | ${name}`).toContain(expectedFragment);
+        assertAllRenderersSafe(pass1, `gfm-autolink-p1 | ${name}`, "commonmark");
+
+        const pass2 = cmSanitizer.sanitize(pass1);
+        expect(pass2, `gfm-autolink-idempotent | ${name}`).toBe(pass1);
+        assertAllRenderersSafe(pass2, `gfm-autolink-p2 | ${name}`, "commonmark");
+      }
+
+      const delAutolinkCases: Array<[string, string, string]> = [
+        [
+          "del-mailto",
+          "<del>mailto:user@disallowed.example</del>",
+          "mailto\u200B\\:user\u200B\\@disallowed",
+        ],
+        [
+          "del-email",
+          "<del>user@disallowed.example.com</del>",
+          "\u200B\\@disallowed",
+        ],
+        [
+          "del-bare-domain",
+          "<del>disallowed.example.com/probe</del>",
+          "~~disallowed\\.example\\.com\\/probe~~",
+        ],
+        [
+          "del-www-domain",
+          "<del>www.disallowed.example.com/probe</del>",
+          "~~www\u200B\\.disallowed\\.example\\.com\\/probe~~",
+        ],
+      ];
+
+      for (const [name, input, expectedFragment] of delAutolinkCases) {
+        const pass1 = cmSanitizer.sanitize(input);
+        expect(pass1.startsWith("~~") && pass1.trimEnd().endsWith("~~"), `gfm-del-double-tilde | ${name}`).toBe(true);
+        expect(pass1, `gfm-del-autolink-p1 | ${name}`).toContain(expectedFragment);
+        assertAllRenderersSafe(pass1, `gfm-del-autolink-p1 | ${name}`, "commonmark");
+
+        const pass2 = cmSanitizer.sanitize(pass1);
+        expect(pass2, `gfm-del-autolink-p2 | ${name}`).toContain(
+          expectedFragment.replace(/^~~|~~$/g, ""),
+        );
+        assertAllRenderersSafe(pass2, `gfm-del-autolink-p2 | ${name}`, "commonmark");
+
+        const pass3 = cmSanitizer.sanitize(pass2);
+        expect(pass3, `gfm-del-autolink-stable | ${name}`).toBe(pass2);
+      }
+
+      const special = cmSanitizer.sanitize("Special chars: !@#$%^&*()");
+      expect(special).not.toContain("\u200B");
+      expect(special).toBe("Special chars\\: \\!\\@\\#\\$\\%\\^\\&\\*\\(\\)\n");
+    });
+
+    test("neutralizes HTML character references in emitted URLs across all renderers and modes", () => {
+      const entityUrlCases: Array<[string, string]> = [
+        ["autolink-dotdot-entity", "<https://example.com/ok/&#x2e;&#x2e;/probe>"],
+        [
+          "link-dotdot-entity",
+          "[x](https://example.com/ok/&amp;#x2e;&amp;#x2e;/probe)",
+        ],
+        [
+          "link-named-period-entity",
+          "[x](https://example.com/ok/&amp;period;&amp;period;/probe)",
+        ],
+        [
+          "autolink-sttf-entity",
+          "<https://example.com/ok/&#x23;&#x3a;&#x7e;&#x3a;text=secret>",
+        ],
+        [
+          "link-sttf-entity",
+          "[x](https://example.com/ok/&amp;#x23;&amp;#x3a;&amp;#x7e;&amp;#x3a;text=secret)",
+        ],
+        ["hash-sttf-entity", "[x](#&amp;#x3a;&amp;#x7e;&amp;#x3a;text=secret)"],
+        ["autolink-lf-entity", "<https://example.com/ok/&#x0a;x>"],
+        ["query-lf-entity", "[x](https://example.com/ok/?q=&amp;#x0a;x)"],
+        ["autolink-bare-hash-entity", "<https://example.com/ok/&#xample>"],
+      ];
+
+      for (const [mode, sanitizer] of sanitizers) {
+        const activeRenderers =
+          mode === "commonmark"
+            ? RENDERERS.filter(([name]) => name !== "showdown")
+            : RENDERERS;
+
+        for (const [name, input] of entityUrlCases) {
+          const pass1 = sanitizer.sanitize(input);
+          const pass2 = sanitizer.sanitize(pass1);
+          assertAllRenderersSafe(pass1, `entity-url-p1 | ${mode} | ${name}`, mode);
+          assertAllRenderersSafe(pass2, `entity-url-p2 | ${mode} | ${name}`, mode);
+
+          for (const [passLabel, md] of [
+            ["p1", pass1],
+            ["p2", pass2],
+          ] as const) {
+            for (const [rendererName, render] of activeRenderers) {
+              const html = render(md);
+              const container = sharedDocument.createElement("div");
+              container.innerHTML = html;
+              for (const anchor of Array.from(container.querySelectorAll("a[href]"))) {
+                const href = anchor.getAttribute("href") ?? "";
+                expect(
+                  href,
+                  `no ../ in href | ${mode} | ${name} | ${passLabel} | ${rendererName}`,
+                ).not.toContain("../");
+                expect(
+                  href.toLowerCase(),
+                  `no :~: in href | ${mode} | ${name} | ${passLabel} | ${rendererName}`,
+                ).not.toContain(":~:");
+                expect(
+                  href,
+                  `no CR/LF in href | ${mode} | ${name} | ${passLabel} | ${rendererName}`,
+                ).not.toMatch(/[\r\n]/);
+              }
+            }
+          }
+        }
+
+        // Normal query strings remain untouched
+        expect(sanitizer.sanitize("[q](https://example.com/ok/?a=1&b=2)")).toBe(
+          "[q](https://example.com/ok/?a=1&b=2)\n",
+        );
+
+        // <del><code>...</code></del> emits double-tilde ~~ in both modes
+        const delCodeUrl = sanitizer.sanitize(
+          "<del><code>(https://disallowed.example/probe)</code></del>",
+        );
+        expect(delCodeUrl).toBe("~~`(https://disallowed.example/probe)`~~\n");
+        assertAllRenderersSafe(delCodeUrl, `del-code-url-p1 | ${mode}`, mode);
+        assertAllRenderersSafe(
+          sanitizer.sanitize(delCodeUrl),
+          `del-code-url-p2 | ${mode}`,
+          mode,
+        );
+      }
+    });
   });
 
   describe("Generator 7: Malformed HTML, Foreign Content & Token-Soup Mutation Fuzzer", () => {

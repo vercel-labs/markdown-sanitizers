@@ -39,6 +39,31 @@ import {
 
 const SMIL_STRIP_OBFUSCATION_RE = /[\u0000-\u0020\p{Cc}\p{Cf}\u180e]+/gu;
 const VALID_SMIL_ATTR_NAME_RE = /^[a-z][a-z0-9:_-]*$/i;
+const ALLOWED_TABLE_CELL_ALIGN = new Set([
+  "left",
+  "center",
+  "right",
+  "justify",
+  "char",
+]);
+const DOCUMENT_CLOBBERING_NAME_TAGS = new Set([
+  "img",
+  "form",
+  "embed",
+  "object",
+  "iframe",
+  "details",
+  "map",
+  "a",
+]);
+export const DOCUMENT_CLOBBERING_ID_TAGS = new Set(["object", "embed", "map"]);
+const SAFE_OBJECT_EMBED_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+]);
 
 type BlockedResult = { type: "remove" } | { type: "replace"; element: Element };
 
@@ -302,6 +327,25 @@ export const SMIL_BLOCKED_ATTR_TARGETS = new Set([
   "autofocus",
   "popover",
   "form",
+  "for",
+  "htmlfor",
+  "download",
+  "name",
+  "usemap",
+  "list",
+  "slot",
+  "accesskey",
+  "headers",
+  "tabindex",
+  "allow",
+  "csp",
+  "allowfullscreen",
+  "browsingtopics",
+  "adauctionheaders",
+  "type",
+  "anchor",
+  "contenteditable",
+  "shadowroot",
   "shadowrootmode",
   "shadowrootclonable",
   "shadowrootdelegatesfocus",
@@ -430,7 +474,10 @@ export function sanitizeSecondaryAttributes(
       const localLower = lower.includes(":")
         ? lower.slice(lower.lastIndexOf(":") + 1)
         : lower;
-      if (/^on[a-z]/.test(lower) || /^on[a-z]/.test(localLower)) {
+      if (
+        (lower.length > 2 && lower.startsWith("on")) ||
+        (localLower.length > 2 && localLower.startsWith("on"))
+      ) {
         delete props[key];
         continue;
       }
@@ -510,6 +557,30 @@ export function sanitizeSecondaryAttributes(
     "autoFocus",
     "popover",
     "form",
+    "for",
+    "htmlFor",
+    "htmlfor",
+    "download",
+    "usemap",
+    "useMap",
+    "list",
+    "slot",
+    "accesskey",
+    "accessKey",
+    "headers",
+    "allow",
+    "csp",
+    "allowfullscreen",
+    "allowFullScreen",
+    "browsingtopics",
+    "browsingTopics",
+    "adauctionheaders",
+    "adAuctionHeaders",
+    "anchor",
+    "contenteditable",
+    "contentEditable",
+    "shadowroot",
+    "shadowRoot",
     "shadowrootmode",
     "shadowRootMode",
     "shadowrootclonable",
@@ -617,6 +688,94 @@ export function sanitizeSecondaryAttributes(
           delete props.attributionsrc;
         } else {
           props.attributionsrc = cleaned;
+        }
+      }
+    }
+  }
+
+  // Strip HTMLDocument / window DOM-clobbering name and id attributes
+  if (DOCUMENT_CLOBBERING_NAME_TAGS.has(tagLower)) {
+    deleteAttributeCaseInsensitive(props, ["name"]);
+  }
+  if (DOCUMENT_CLOBBERING_ID_TAGS.has(tagLower)) {
+    deleteAttributeCaseInsensitive(props, ["id"]);
+  }
+
+  // Strip name on radio <input> (failing closed on duplicate/non-string/control-char type)
+  // so form-less radio buttons cannot join and deselect host-page radio groups
+  if (tagLower === "input") {
+    let typeCount = 0;
+    let stripInputName = false;
+    for (const key of Object.keys(props)) {
+      if (asciiToLowerCase(key) === "type") {
+        typeCount++;
+        const val = props[key];
+        if (
+          typeof val !== "string" ||
+          CONTROL_CHAR_RE.test(val) ||
+          asciiToLowerCase(val.trim()) === "radio"
+        ) {
+          stripInputName = true;
+        }
+      }
+    }
+    if (typeCount > 1 || stripInputName) {
+      deleteAttributeCaseInsensitive(props, ["name"]);
+    }
+  }
+
+  // Allowlist tabindex <= 0 (0 and negative integers) while stripping positive, invalid, or duplicate tabindex
+  const tabIndexAttr = canonicalizeAttribute(props, "tabIndex", ["tabindex"]);
+  if (tabIndexAttr.present) {
+    if (tabIndexAttr.conflicted) {
+      delete props.tabIndex;
+    } else if (typeof tabIndexAttr.value === "number") {
+      if (
+        !Number.isSafeInteger(tabIndexAttr.value) ||
+        tabIndexAttr.value > 0
+      ) {
+        delete props.tabIndex;
+      } else {
+        props.tabIndex = String(
+          tabIndexAttr.value === 0 ? 0 : tabIndexAttr.value,
+        );
+      }
+    } else if (typeof tabIndexAttr.value === "string") {
+      const rawTab = tabIndexAttr.value.trim();
+      if (
+        CONTROL_CHAR_RE.test(tabIndexAttr.value) ||
+        !/^[+-]?\d+$/.test(rawTab)
+      ) {
+        delete props.tabIndex;
+      } else {
+        const parsedTab = Number.parseInt(rawTab, 10);
+        if (!Number.isSafeInteger(parsedTab) || parsedTab > 0) {
+          delete props.tabIndex;
+        } else {
+          props.tabIndex = String(parsedTab === 0 ? 0 : parsedTab);
+        }
+      }
+    } else {
+      delete props.tabIndex;
+    }
+  }
+
+  // Allowlist align on <td> / <th> to prevent CSS injection via downstream align-to-style transforms
+  if (tagLower === "td" || tagLower === "th") {
+    const alignAttr = canonicalizeAttribute(props, "align");
+    if (alignAttr.present) {
+      if (
+        alignAttr.conflicted ||
+        typeof alignAttr.value !== "string" ||
+        CONTROL_CHAR_RE.test(alignAttr.value)
+      ) {
+        delete props.align;
+      } else {
+        const normalizedAlign = asciiToLowerCase(alignAttr.value.trim());
+        if (ALLOWED_TABLE_CELL_ALIGN.has(normalizedAlign)) {
+          props.align = normalizedAlign;
+        } else {
+          delete props.align;
         }
       }
     }
@@ -777,10 +936,11 @@ export function processElementNode(
 
   const removeOrNeutralizeElement = (): VisitAction => {
     if (parent && index >= 0 && !Object.isFrozen(parent.children)) {
-      parent.children.splice(index, 1);
+      parent.children[index] = null;
       return "remove";
     }
-    setPlainProperty(node, "tagName", "span");
+    const neutralTag = inMathML ? "mrow" : inSvg ? "g" : "span";
+    setPlainProperty(node, "tagName", neutralTag);
     setPlainProperty(node, "properties", {});
     setPlainProperty(node, "children", []);
     return "skip";
@@ -1063,8 +1223,8 @@ export function processElementNode(
         allowDataImages,
         false,
       );
-      // Prevent HTML5 RAWTEXT </style> breakout or HTML comment injection after CSS decoding
-      if (!cleaned || /<\s*\/|<!--/i.test(cleaned)) {
+      // Prevent HTML5 RAWTEXT </style> breakout, nested <style>, HTML comments, or residual @import after CSS decoding
+      if (!cleaned || /<\s*\/|<!--|<style|@import(?=$|[^a-z0-9_-])/i.test(cleaned)) {
         setPlainProperty(node, "children", []);
       } else {
         setPlainProperty(node, "children", [{ type: "text", value: cleaned }]);
@@ -1129,7 +1289,7 @@ export function processElementNode(
           replacementTag,
         );
         if (result.type === "remove") {
-          parent.children.splice(index, 1);
+          parent.children[index] = null;
           return "remove";
         }
         parent.children[index] = result.element;
@@ -1211,7 +1371,7 @@ export function processElementNode(
           replacementTag,
         );
         if (result.type === "remove") {
-          parent.children.splice(index, 1);
+          parent.children[index] = null;
           return "remove";
         }
         parent.children[index] = result.element;
@@ -1240,13 +1400,44 @@ export function processElementNode(
     deleteAttributeCaseInsensitive(props, ["precedence"]);
   } else if (tagLower === "form") {
     deleteAttributeCaseInsensitive(props, ["target", "rel"]);
+  } else if (tagLower === "object" || tagLower === "embed") {
+    // Restrict <object> and <embed> to explicit safe raster image MIME types so they
+    // cannot instantiate unsandboxed HTML/SVG/PDF active browsing contexts
+    deleteAttributeCaseInsensitive(props, [
+      "codebase",
+      "codeBase",
+      "archive",
+      "classid",
+      "classId",
+    ]);
+    const typeAttr = canonicalizeAttribute(props, "type");
+    let safeMimeType: string | null = null;
+    if (
+      typeAttr.present &&
+      !typeAttr.conflicted &&
+      typeof typeAttr.value === "string" &&
+      !CONTROL_CHAR_RE.test(typeAttr.value)
+    ) {
+      const trimmedLowerType = asciiToLowerCase(typeAttr.value.trim());
+      if (SAFE_OBJECT_EMBED_MIME_TYPES.has(trimmedLowerType)) {
+        safeMimeType = trimmedLowerType;
+      }
+    }
+    if (safeMimeType === null) {
+      deleteAttributeCaseInsensitive(props, ["data", "src", "type"]);
+    } else {
+      props.type = safeMimeType;
+    }
   }
 
   // All other HTML/SVG/MathML elements: sanitize any URL-bearing attributes
   sanitizeSecondaryAttributes(props, tagLower, new Set(), config);
 
-  // Clear <iframe> fallback children so HTML5 RAWTEXT serialization cannot emit </iframe><script>
+  // Clear <iframe> fallback children so HTML5 RAWTEXT serialization cannot emit </iframe><script>,
+  // and enforce sandbox="" isolation so embedded frames cannot execute scripts, share origin, or navigate _top
   if (tagLower === "iframe") {
+    deleteAttributeCaseInsensitive(props, ["sandbox"]);
+    setPlainProperty(props, "sandbox", "");
     setPlainProperty(node, "children", []);
     return "skip";
   }
@@ -1322,7 +1513,16 @@ export function getNodeNamespacePrefix(node: unknown): string {
   return lower.includes(":") ? lower.slice(0, lower.lastIndexOf(":")) : "";
 }
 
-export function nextMathMLState(node: unknown, currentInMathML: boolean): boolean {
+export function nextMathMLState(
+  node: unknown,
+  currentInMathML: boolean,
+  currentInSvg = false,
+): boolean {
+  // Per WHATWG HTML §13.2.6.5, <math> directly inside <svg> (outside <foreignObject>/<desc>)
+  // stays in the SVG namespace and does NOT enter MathML.
+  if (currentInSvg) {
+    return false;
+  }
   const local = getLocalTagLower(node);
   const ns = getNodeNamespacePrefix(node);
   // Per WHATWG HTML §13.2.6.5, <annotation-xml> is an HTML integration point ONLY when
@@ -1350,11 +1550,12 @@ export function nextSvgState(
   if (
     local === "foreignobject" ||
     local === "desc" ||
-    local === "math" ||
-    local === "annotation-xml" ||
     HTML5_FOREIGN_BREAKOUT_TAGS.has(local)
   ) {
     return false;
+  }
+  if (local === "math") {
+    return currentInSvg;
   }
   if (local === "svg" || ns === "svg") return true;
   return currentInSvg;

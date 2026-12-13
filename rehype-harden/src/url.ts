@@ -40,18 +40,84 @@ export function normalizeAllowedProtocols(allowedProtocols: string[]): string[] 
   return out;
 }
 
+const SCHEME_WHITESPACE_RE =
+  /^[a-z][a-z0-9+.-]*:[\s\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/i;
+const MALFORMED_HTTP_SCHEME_RE = /^https?:(?!\/\/)/i;
+const FORBIDDEN_OPAQUE_HOST_RE = /[ <>"`^{}|[\]\\#/?:@]/;
+
+function isValidHttpHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return /^\[[0-9a-f:.]+\]$/i.test(hostname);
+  }
+  return (
+    /^[a-z0-9._-]+$/i.test(hostname) &&
+    !hostname.includes("..") &&
+    !hostname.startsWith(".")
+  );
+}
+
+export function rejectUnsafeHost(parsed: URL): URL | null {
+  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+    if (!isValidHttpHostname(parsed.hostname)) {
+      return null;
+    }
+    return parsed;
+  }
+  if (parsed.hostname) {
+    if (
+      !(parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")) &&
+      FORBIDDEN_OPAQUE_HOST_RE.test(parsed.hostname)
+    ) {
+      return null;
+    }
+    return parsed;
+  }
+  // Inspect //authority inside pathname for engines that parse non-special schemes with empty hostname
+  if (parsed.pathname.startsWith("//")) {
+    const rest = parsed.pathname.slice(2);
+    const slashIdx = rest.indexOf("/");
+    const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+    const atIdx = authority.lastIndexOf("@");
+    const hostPort = atIdx === -1 ? authority : authority.slice(atIdx + 1);
+    if (hostPort.startsWith("[")) {
+      const closeBracket = hostPort.indexOf("]");
+      if (closeBracket === -1) return null;
+      const afterBracket = hostPort.slice(closeBracket + 1);
+      if (afterBracket && !/^:\d*$/.test(afterBracket)) return null;
+    } else {
+      const colonIdx = hostPort.indexOf(":");
+      const host = colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx);
+      const port = colonIdx === -1 ? "" : hostPort.slice(colonIdx + 1);
+      if (
+        (colonIdx !== -1 && !/^\d*$/.test(port)) ||
+        FORBIDDEN_OPAQUE_HOST_RE.test(host)
+      ) {
+        return null;
+      }
+    }
+  }
+  return parsed;
+}
+
 function parseUrl(url: unknown, defaultOrigin: string): URL | null {
   if (typeof url !== "string") return null;
   const trimmed = url.trim();
   if (!trimmed) return null;
+  if (
+    SCHEME_WHITESPACE_RE.test(trimmed) ||
+    MALFORMED_HTTP_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
   try {
     // Try to parse as absolute URL first
-    return new URL(trimmed);
+    return rejectUnsafeHost(new URL(trimmed));
   } catch {
     // If that fails and we have a defaultOrigin, try with it
     if (defaultOrigin) {
       try {
-        return new URL(trimmed, defaultOrigin);
+        return rejectUnsafeHost(new URL(trimmed, defaultOrigin));
       } catch {
         return null;
       }
@@ -60,7 +126,7 @@ function parseUrl(url: unknown, defaultOrigin: string): URL | null {
     // This allows wildcard "*" to work with relative URLs
     if (isPathRelativeUrl(trimmed)) {
       try {
-        return new URL(trimmed, "http://example.com");
+        return rejectUnsafeHost(new URL(trimmed, "http://example.com"));
       } catch {
         return null;
       }
@@ -87,9 +153,147 @@ function isPathRelativeUrl(url: unknown): boolean {
  * WHATWG URL serializer does for this case, prefix `/.` so that the output
  * still resolves to exactly the same path on the same origin.
  */
+function canonicalizePathname(pathname: string): string {
+  return pathname.replace(/\^/g, "%5E").replace(/\|/g, "%7C");
+}
+
+function serializeHttpUrl(parsedUrl: URL): string {
+  const safePathname = canonicalizePathname(parsedUrl.pathname);
+  if (safePathname === parsedUrl.pathname) {
+    return parsedUrl.href;
+  }
+  const auth =
+    parsedUrl.username || parsedUrl.password
+      ? `${parsedUrl.username}${parsedUrl.password ? `:${parsedUrl.password}` : ""}@`
+      : "";
+  return `${parsedUrl.protocol}//${auth}${parsedUrl.host}${safePathname}${parsedUrl.search}${parsedUrl.hash}`;
+}
+
+const NON_HTTP_PATH_ENCODE_RE = /[ "<>`{}^|]/g;
+const NON_HTTP_PATH_ENCODE_MAP: Record<string, string> = {
+  " ": "%20",
+  '"': "%22",
+  "<": "%3C",
+  ">": "%3E",
+  "`": "%60",
+  "{": "%7B",
+  "}": "%7D",
+  "^": "%5E",
+  "|": "%7C",
+};
+
+function canonicalizeNonHttpPath(path: string): string {
+  return path.replace(
+    NON_HTTP_PATH_ENCODE_RE,
+    (ch) => NON_HTTP_PATH_ENCODE_MAP[ch],
+  );
+}
+
+const NON_HTTP_QUERY_ENCODE_RE = /[ "'<>]/g;
+const NON_HTTP_QUERY_ENCODE_MAP: Record<string, string> = {
+  " ": "%20",
+  '"': "%22",
+  "'": "%27",
+  "<": "%3C",
+  ">": "%3E",
+};
+
+function canonicalizeNonHttpQuery(query: string): string {
+  return query.replace(
+    NON_HTTP_QUERY_ENCODE_RE,
+    (ch) => NON_HTTP_QUERY_ENCODE_MAP[ch],
+  );
+}
+
+const NON_HTTP_USERINFO_ENCODE_RE = /[ "<>`^{}|[\]\\;=?/@:]/g;
+
+function encodeUserinfoPart(part: string): string {
+  return part.replace(
+    NON_HTTP_USERINFO_ENCODE_RE,
+    (ch) => "%" + ch.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0"),
+  );
+}
+
+export function serializeNonHttpUrl(parsedUrl: URL): string {
+  let safePathname: string;
+  if (!parsedUrl.hostname && parsedUrl.pathname.startsWith("//")) {
+    const slashIdx = parsedUrl.pathname.indexOf("/", 2);
+    const rawAuthority =
+      slashIdx === -1
+        ? parsedUrl.pathname.slice(2)
+        : parsedUrl.pathname.slice(2, slashIdx);
+    const atIdx = rawAuthority.lastIndexOf("@");
+    const rawUserinfo = atIdx === -1 ? "" : rawAuthority.slice(0, atIdx);
+    const rawHostPort =
+      atIdx === -1 ? rawAuthority : rawAuthority.slice(atIdx + 1);
+    const cleanHostPort =
+      rawHostPort.endsWith(":") &&
+      !(rawHostPort.startsWith("[") && rawHostPort.endsWith("]"))
+        ? rawHostPort.slice(0, -1)
+        : rawHostPort;
+    let cleanAuthority = cleanHostPort;
+    if (atIdx !== -1) {
+      const colonIdx = rawUserinfo.indexOf(":");
+      const encodedUserinfo =
+        colonIdx === -1
+          ? encodeUserinfoPart(rawUserinfo)
+          : `${encodeUserinfoPart(rawUserinfo.slice(0, colonIdx))}:${encodeUserinfoPart(rawUserinfo.slice(colonIdx + 1))}`;
+      cleanAuthority = `${encodedUserinfo}@${cleanHostPort}`;
+    }
+    const pathPart =
+      slashIdx === -1
+        ? atIdx !== -1 && parsedUrl.hash
+          ? "/"
+          : ""
+        : canonicalizeNonHttpPath(parsedUrl.pathname.slice(slashIdx));
+    safePathname = "//" + cleanAuthority + pathPart;
+  } else if (parsedUrl.hostname || parsedUrl.pathname.startsWith("/")) {
+    safePathname = canonicalizeNonHttpPath(parsedUrl.pathname);
+    if (
+      safePathname === "" &&
+      parsedUrl.hostname &&
+      (parsedUrl.username || parsedUrl.password) &&
+      parsedUrl.hash
+    ) {
+      safePathname = "/";
+    }
+  } else {
+    safePathname = canonicalizePathname(parsedUrl.pathname);
+  }
+  const rawSearch = parsedUrl.search ?? "";
+  const safeSearch = canonicalizeNonHttpQuery(rawSearch);
+  if (safePathname === parsedUrl.pathname && safeSearch === rawSearch) {
+    return parsedUrl.href;
+  }
+  const href = parsedUrl.href;
+  const qIdx = href.indexOf("?");
+  const hIdx = href.indexOf("#");
+  const tailIdx =
+    qIdx === -1
+      ? hIdx === -1
+        ? href.length
+        : hIdx
+      : hIdx === -1
+        ? qIdx
+        : Math.min(qIdx, hIdx);
+  const head = href.slice(0, tailIdx);
+  const rebuiltHead = head.endsWith(parsedUrl.pathname)
+    ? head.slice(0, head.length - parsedUrl.pathname.length) + safePathname
+    : head;
+  let tail = href.slice(tailIdx);
+  if (safeSearch !== rawSearch && qIdx !== -1 && (hIdx === -1 || qIdx < hIdx)) {
+    const queryEnd = hIdx === -1 ? href.length : hIdx;
+    tail =
+      canonicalizeNonHttpQuery(href.slice(qIdx, queryEnd)) +
+      href.slice(queryEnd);
+  }
+  return rebuiltHead + tail;
+}
+
 function toPathRelativeUrl(parsedUrl: URL): string {
-  const path = parsedUrl.pathname + parsedUrl.search + parsedUrl.hash;
-  if (parsedUrl.pathname.startsWith("//")) {
+  const safePathname = canonicalizePathname(parsedUrl.pathname);
+  const path = safePathname + parsedUrl.search + parsedUrl.hash;
+  if (safePathname.startsWith("//")) {
     return "/." + path;
   }
   return path;
@@ -145,46 +349,97 @@ const SAFE_DATA_IMAGE_RE =
 const BASE64_PAYLOAD_RE = /^[A-Za-z0-9+/= \t\r\n\f]+$/;
 
 const ENCODED_TRAVERSAL_RE = /(?:^|\/|%2f|%5c)(?:\.|%2e){2}(?:\/|%2f|%5c|$)/i;
+const FRAGMENT_DIRECTIVE_RE = /(?::|%3a)(?:~|%7e)(?::|%3a)/i;
 
 // All Unicode Control (Cc) & Format (Cf) codepoints plus Mongolian vowel separator and LS/PS
 
 const ENCODED_CONTROL_CHAR_RE = /%(?:0[0-9a-f]|1[0-9a-f]|7f)/i;
 
+function hexDigitValue(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
+}
+
+function parsePercentByte(str: string, idx: number): number {
+  if (idx + 2 >= str.length || str.charCodeAt(idx) !== 37) return -1;
+  const hi = hexDigitValue(str.charCodeAt(idx + 1));
+  const lo = hexDigitValue(str.charCodeAt(idx + 2));
+  return hi === -1 || lo === -1 ? -1 : (hi << 4) | lo;
+}
+
 export function hasControlChars(candidate: string): boolean {
+  if (typeof candidate !== "string") return true;
   if (CONTROL_CHAR_RE.test(candidate)) return true;
+  if (!candidate.includes("%")) return false;
   if (ENCODED_CONTROL_CHAR_RE.test(candidate)) return true;
-  const partiallyDecoded = candidate.replace(/(?:%[0-9a-f]{2})+/gi, (seq) => {
-    try {
-      return decodeURIComponent(seq);
-    } catch {
-      // Fallback: decode valid 1-4 byte UTF-8 percent sub-sequences even if preceded by an invalid byte
-      let out = "";
-      let idx = 0;
-      while (idx < seq.length) {
-        let matched = false;
-        for (let bytes = 4; bytes >= 1; bytes--) {
-          const sliceLen = bytes * 3;
-          if (idx + sliceLen <= seq.length) {
-            const sub = seq.slice(idx, idx + sliceLen);
-            try {
-              out += decodeURIComponent(sub);
-              idx += sliceLen;
-              matched = true;
-              break;
-            } catch {
-              // try shorter sequence
-            }
-          }
-        }
-        if (!matched) {
-          out += seq.slice(idx, idx + 3);
-          idx += 3;
-        }
-      }
-      return out;
+
+  const n = candidate.length;
+  let i = candidate.indexOf("%");
+  while (i !== -1 && i + 2 < n) {
+    const b0 = parsePercentByte(candidate, i);
+    if (b0 === -1) {
+      i = candidate.indexOf("%", i + 1);
+      continue;
     }
-  });
-  return CONTROL_CHAR_RE.test(partiallyDecoded);
+
+    if (b0 <= 0x7f) {
+      // ASCII controls 0x00..0x1F and 0x7F already caught by ENCODED_CONTROL_CHAR_RE
+      i = candidate.indexOf("%", i + 3);
+      continue;
+    }
+
+    let cp = -1;
+    let consumed = 3;
+
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      const b1 = parsePercentByte(candidate, i + 3);
+      if (b1 >= 0x80 && b1 <= 0xbf) {
+        cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+        consumed = 6;
+      }
+    } else if (b0 >= 0xe0 && b0 <= 0xef) {
+      const b1 = parsePercentByte(candidate, i + 3);
+      const b2 = parsePercentByte(candidate, i + 6);
+      const b1Valid =
+        b0 === 0xe0
+          ? b1 >= 0xa0 && b1 <= 0xbf
+          : b0 === 0xed
+            ? b1 >= 0x80 && b1 <= 0x9f
+            : b1 >= 0x80 && b1 <= 0xbf;
+      if (b1Valid && b2 >= 0x80 && b2 <= 0xbf) {
+        cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+        consumed = 9;
+      }
+    } else if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const b1 = parsePercentByte(candidate, i + 3);
+      const b2 = parsePercentByte(candidate, i + 6);
+      const b3 = parsePercentByte(candidate, i + 9);
+      const b1Valid =
+        b0 === 0xf0
+          ? b1 >= 0x90 && b1 <= 0xbf
+          : b0 === 0xf4
+            ? b1 >= 0x80 && b1 <= 0x8f
+            : b1 >= 0x80 && b1 <= 0xbf;
+      if (b1Valid && b2 >= 0x80 && b2 <= 0xbf && b3 >= 0x80 && b3 <= 0xbf) {
+        cp =
+          ((b0 & 0x07) << 18) |
+          ((b1 & 0x3f) << 12) |
+          ((b2 & 0x3f) << 6) |
+          (b3 & 0x3f);
+        consumed = 12;
+      }
+    }
+
+    if (cp !== -1 && CONTROL_CHAR_RE.test(String.fromCodePoint(cp))) {
+      return true;
+    }
+
+    i = candidate.indexOf("%", i + consumed);
+  }
+
+  return false;
 }
 
 export function validateDataImageUrl(rawUrl: string, parsedUrl: URL): string | null {
@@ -207,29 +462,37 @@ export function validateDataImageUrl(rawUrl: string, parsedUrl: URL): string | n
   return parsedUrl.href;
 }
 
+const BLOB_UNSAFE_INNER_RE = /(?:\.|%2e){2}|\\|%5c|%20/i;
+
 export function validateBlobUrl(rawUrl: string, parsedUrl: URL): string | null {
-  if (CONTROL_CHAR_RE.test(rawUrl.replace(/[\t\r\n]/g, ""))) {
+  if (hasControlChars(rawUrl)) {
     return null;
   }
   const trimmed = rawUrl.trim();
   if (
     !trimmed ||
-    CONTROL_CHAR_RE.test(trimmed) ||
-    CONTROL_CHAR_RE.test(parsedUrl.href)
+    /\s/.test(trimmed) ||
+    hasControlChars(parsedUrl.href)
   ) {
     return null;
   }
   const inner = parsedUrl.pathname;
-  if (!inner) {
+  if (
+    !inner ||
+    BLOB_UNSAFE_INNER_RE.test(trimmed.slice(5)) ||
+    BLOB_UNSAFE_INNER_RE.test(inner + parsedUrl.search + parsedUrl.hash)
+  ) {
     return null;
   }
   if (asciiToLowerCase(inner).startsWith("null/")) {
     if (
-      /\s/.test(trimmed) ||
       !/^null\/[^/\s#?]+$/i.test(inner) ||
-      inner.includes("..") ||
+      /%2f/i.test(inner) ||
+      ENCODED_TRAVERSAL_RE.test(inner) ||
       parsedUrl.search ||
-      parsedUrl.hash
+      parsedUrl.hash ||
+      trimmed.includes("#") ||
+      trimmed.includes("?")
     ) {
       return null;
     }
@@ -238,11 +501,7 @@ export function validateBlobUrl(rawUrl: string, parsedUrl: URL): string | null {
   if (!/^https?:\/\//i.test(inner)) {
     return null;
   }
-  if (
-    inner.includes("..") ||
-    ENCODED_TRAVERSAL_RE.test(inner) ||
-    inner.includes("\\")
-  ) {
+  if (ENCODED_TRAVERSAL_RE.test(inner)) {
     return null;
   }
   try {
@@ -250,13 +509,20 @@ export function validateBlobUrl(rawUrl: string, parsedUrl: URL): string | null {
     if (innerUrl.protocol !== "https:" && innerUrl.protocol !== "http:") {
       return null;
     }
-    if (!innerUrl.hostname || innerUrl.username || innerUrl.password) {
+    if (
+      !isValidHttpHostname(innerUrl.hostname) ||
+      innerUrl.username ||
+      innerUrl.password
+    ) {
       return null;
     }
     if (innerUrl.pathname.length <= 1) {
       return null;
     }
-    return `blob:${innerUrl.origin}${innerUrl.pathname}${parsedUrl.search}${parsedUrl.hash}`;
+    if (BLOB_UNSAFE_INNER_RE.test(innerUrl.origin + innerUrl.pathname)) {
+      return null;
+    }
+    return `blob:${innerUrl.origin}${canonicalizePathname(innerUrl.pathname)}${parsedUrl.search}${parsedUrl.hash}`;
   } catch {
     return null;
   }
@@ -363,7 +629,7 @@ export function transformUrl(
 
   // Allow hash-only (fragment-only) URLs - they navigate within the current page
   if (trimmed.startsWith("#") && !isImage && !httpOnly) {
-    if (hasControlChars(trimmed)) {
+    if (hasControlChars(trimmed) || FRAGMENT_DIRECTIVE_RE.test(trimmed)) {
       return null;
     }
     if (trimmed === "#") {
@@ -371,7 +637,12 @@ export function transformUrl(
     }
     try {
       const testUrl = new URL(trimmed, "http://example.com");
-      if (testUrl.pathname === "/" && testUrl.search === "" && testUrl.hash) {
+      if (
+        testUrl.pathname === "/" &&
+        testUrl.search === "" &&
+        testUrl.hash &&
+        !FRAGMENT_DIRECTIVE_RE.test(testUrl.hash)
+      ) {
         return testUrl.hash;
       }
     } catch {
@@ -382,6 +653,15 @@ export function transformUrl(
 
   const parsedUrl = parseUrl(url, defaultOrigin);
   if (!parsedUrl) return null;
+
+  // Reject Scroll-to-Text-Fragment directives (#:~:text=...) across all URL schemes
+  if (
+    (parsedUrl.hash && FRAGMENT_DIRECTIVE_RE.test(parsedUrl.hash)) ||
+    (trimmed.includes("#") &&
+      FRAGMENT_DIRECTIVE_RE.test(trimmed.slice(trimmed.indexOf("#"))))
+  ) {
+    return null;
+  }
 
   // Handle data: URLs - only allowed for validated image data URLs when enabled
   if (parsedUrl.protocol === "data:") {
@@ -419,7 +699,7 @@ export function transformUrl(
     if (!isProtocolAllowed) {
       return null;
     }
-    return parsedUrl.href;
+    return serializeNonHttpUrl(parsedUrl);
   }
 
   // Reject control/bidi/format chars (raw or percent-encoded) in http(s) URLs.
@@ -451,7 +731,7 @@ export function transformUrl(
     if (inputWasRelative) {
       return toPathRelativeUrl(parsedUrl);
     }
-    return parsedUrl.href;
+    return serializeHttpUrl(parsedUrl);
   }
 
   // Check for wildcard - allow all http/https URLs except credential-bearing authority confusion
@@ -462,7 +742,7 @@ export function transformUrl(
     if (inputWasRelative) {
       return toPathRelativeUrl(parsedUrl);
     }
-    return parsedUrl.href;
+    return serializeHttpUrl(parsedUrl);
   }
 
   return null;
@@ -514,7 +794,9 @@ export function sanitizeSrcSet(
 
     // 3. Trailing commas on URL terminate the candidate without a descriptor
     if (candidateUrl.endsWith(",")) {
-      candidateUrl = candidateUrl.replace(/,+$/, "");
+      let end = candidateUrl.length;
+      while (end > 0 && candidateUrl.charCodeAt(end - 1) === 44) end--;
+      candidateUrl = candidateUrl.slice(0, end);
     } else {
       // 4. Descriptor tokenizer (in-descriptor / in-parens states)
       while (pos < n && isAsciiWs(raw[pos])) {
@@ -539,9 +821,11 @@ export function sanitizeSrcSet(
         }
         pos++;
       }
-      descriptor = raw
-        .slice(descStart, descEnd)
-        .replace(/^[ \t\n\f\r]+|[ \t\n\f\r]+$/g, "");
+      let dStart = descStart;
+      let dEnd = descEnd;
+      while (dStart < dEnd && isAsciiWs(raw[dStart])) dStart++;
+      while (dEnd > dStart && isAsciiWs(raw[dEnd - 1])) dEnd--;
+      descriptor = raw.slice(dStart, dEnd);
     }
 
     if (!candidateUrl) continue;
@@ -559,7 +843,12 @@ export function sanitizeSrcSet(
     if (transformed !== null) {
       // Percent-encode trailing commas so WHATWG srcset parsing never strips them or
       // turns following descriptors into relative URLs on re-parse
-      const safeUrl = transformed.replace(/,+$/, (m) => "%2C".repeat(m.length));
+      let end = transformed.length;
+      while (end > 0 && transformed.charCodeAt(end - 1) === 44) end--;
+      const safeUrl =
+        end === transformed.length
+          ? transformed
+          : transformed.slice(0, end) + "%2C".repeat(transformed.length - end);
       if (descriptor && SRCSET_DESCRIPTOR_RE.test(descriptor)) {
         sanitizedCandidates.push(`${safeUrl} ${descriptor}`);
       } else {

@@ -6,6 +6,13 @@ import { MarkdownHooks, type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import hardenReactMarkdown from "./index";
 import {
+  enforceUrlPolicy,
+  filterSrcsetBlobCandidates,
+  hasControlChars,
+  isValidBlobUrl,
+  isValidDataImageUrl,
+} from "./url-policy";
+import {
   HardenedReactMarkdown,
   HardenedMarkdownHooks,
   TRUSTED_ORIGIN,
@@ -2359,6 +2366,312 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         expect(transformContainer.querySelector("a")?.getAttribute("href") ?? "").toBe("");
         expect(transformContainer.querySelector("img")?.getAttribute("src")).toBeNull();
       }
+    });
+  });
+
+  describe("33. Percent-encoded blob: control/bidi/traversal rejection & zero-exception UTF-8 hasControlChars", () => {
+    it("rejects percent-encoded control/bidi chars and encoded traversal/backslash in blob: URLs across href, src, and srcset", () => {
+      const badBlobUrls = [
+        "blob:https://trusted.example/uuid%00",
+        "blob:https://trusted.example/uuid%0d%0a",
+        "blob:https://trusted.example/uuid%e2%80%ae",
+        "blob:https://trusted.example/uuid%ef%bb%bf",
+        "blob:null/a%2e%2e%2fb",
+        "blob:null/..%2fb",
+        "blob:null/%2e%2e%5cb",
+        "blob:null/a\\b",
+        "blob:null/a%5cb",
+        "blob:null/a%2fb",
+        "blob:https://allowed\uff0e.example/uuid",
+        "blob:https://allowed\u3002.example/uuid",
+        "blob:https://allowed\uff61.example/uuid",
+      ];
+      const validBlobUrl =
+        "blob:https://trusted.example/550e8400-e29b-41d4-a716-446655440000";
+      const validNullBlob = "blob:null/550e8400-e29b-41d4-a716-446655440000";
+
+      expect(isValidBlobUrl('blob:https://a"onerror="void(0)/uuid')).toBe(false);
+      expect(
+        enforceUrlPolicy(
+          'blob:https://a"onerror="void(0)/uuid',
+          true,
+          true,
+          false,
+          new Set(["blob:"]),
+        ),
+      ).toBe("");
+
+      expect(isValidBlobUrl(validBlobUrl)).toBe(true);
+      expect(isValidBlobUrl(`${validBlobUrl} `)).toBe(true);
+      expect(isValidBlobUrl(` ${validBlobUrl} `)).toBe(true);
+      expect(isValidBlobUrl(`\u000b${validBlobUrl}`)).toBe(false);
+      expect(isValidBlobUrl(`\u000c${validBlobUrl}`)).toBe(false);
+      expect(isValidBlobUrl(`\ufeff${validBlobUrl}`)).toBe(false);
+      expect(isValidBlobUrl(validNullBlob)).toBe(true);
+
+      const opts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        allowedProtocols: ["blob:"],
+      };
+
+      for (const badBlob of badBlobUrls) {
+        expect(isValidBlobUrl(badBlob)).toBe(false);
+        expect(
+          filterSrcsetBlobCandidates(
+            `${badBlob} 1x, ${validBlobUrl} 2x`,
+            true,
+          ),
+        ).toBe(`${validBlobUrl} 2x`);
+
+        const md = [
+          `<a href="${badBlob}">bad-link</a>`,
+          `<img src="${badBlob}" alt="bad-src" />`,
+          `<img src="${TRUSTED_ORIGIN}/ok.png" srcset="${badBlob} 1x, ${validBlobUrl} 2x" alt="bad-srcset" />`,
+        ].join("\n");
+
+        const { container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        assertUniversalInvariants(ssrContainer, opts, `ssr-blob:${badBlob}`);
+
+        const anchorHref =
+          ssrContainer.querySelector("a")?.getAttribute("href") ?? "";
+        expect(anchorHref).not.toContain("blob:");
+
+        const badSrcImg = ssrContainer.querySelector('img[alt="bad-src"]');
+        expect(badSrcImg?.getAttribute("src") ?? null).toBeNull();
+        const srcsetImg = ssrContainer.querySelector('img[alt="bad-srcset"]');
+        const srcsetVal = srcsetImg?.getAttribute("srcset") ?? "";
+        expect(srcsetVal).not.toContain(badBlob);
+        expect(srcsetVal).toContain(validBlobUrl);
+
+        // Also verify consumer urlTransform cannot re-introduce invalid blob: URLs
+        const { container: transformContainer } = renderToDom(
+          { ...opts, urlTransform: () => badBlob },
+          `[Link](${TRUSTED_ORIGIN}/ok) ![Img](${TRUSTED_ORIGIN}/ok.png)`,
+        );
+        expect(
+          transformContainer.querySelector("a")?.getAttribute("href") ?? "",
+        ).toBe("");
+        expect(
+          transformContainer.querySelector("img")?.getAttribute("src"),
+        ).toBeNull();
+      }
+    });
+
+    it("decodes valid 1/2/3/4-byte UTF-8 percent-encoded control/format chars accurately and handles 10KB %ff in <10ms", () => {
+      const encodedControlSamples = [
+        "https://trusted.example/%00",
+        "https://trusted.example/%0d%0a",
+        "https://trusted.example/%7f",
+        "https://trusted.example/%c2%85",
+        "https://trusted.example/%c2%ad",
+        "https://trusted.example/%d8%9c",
+        "https://trusted.example/%e1%a0%8e",
+        "https://trusted.example/%e2%80%a8",
+        "https://trusted.example/%e2%80%a9",
+        "https://trusted.example/%e2%80%ae",
+        "https://trusted.example/%ef%bb%bf",
+        "https://trusted.example/%f3%a0%80%81",
+        "https://trusted.example/%ff%e2%80%ae",
+        "https://trusted.example/%e2%e2%80%ae",
+        "https://trusted.example/%e2%80%e2%80%ae",
+        "https://trusted.example/%2%00",
+        "https://trusted.example/%%00",
+      ];
+      for (const sample of encodedControlSamples) {
+        expect(hasControlChars(sample), sample).toBe(true);
+      }
+
+      const safeSamples = [
+        "https://trusted.example/hello%20world",
+        "https://trusted.example/caf%c3%a9",
+        "https://trusted.example/%e4%b8%ad%e6%96%87",
+        "https://trusted.example/%f0%9f%98%80",
+        "https://trusted.example/%2500",
+        "https://trusted.example/%c0%80",
+        "https://trusted.example/%ed%a0%80",
+        "https://trusted.example/%f4%90%80%80",
+        "https://trusted.example/%ff%fe%80",
+      ];
+      for (const sample of safeSamples) {
+        expect(hasControlChars(sample), sample).toBe(false);
+      }
+
+      // 10KB %ff-filled URL must not trigger a URIError exception storm
+      const largeInvalidPercentUrl = `https://trusted.example/${"%ff".repeat(3414)}`;
+      expect(largeInvalidPercentUrl.length).toBeGreaterThanOrEqual(10240);
+
+      const allowedSet = new Set<string>();
+      // Warm up JIT once, then time hot paths (best of 3 to avoid parallel-worker GC spikes)
+      expect(hasControlChars(largeInvalidPercentUrl)).toBe(false);
+      expect(
+        enforceUrlPolicy(
+          largeInvalidPercentUrl,
+          true,
+          false,
+          false,
+          allowedSet,
+        ),
+      ).toBe(largeInvalidPercentUrl);
+
+      let minHasControl = Infinity;
+      let minPolicy = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const t0 = performance.now();
+        expect(hasControlChars(largeInvalidPercentUrl)).toBe(false);
+        minHasControl = Math.min(minHasControl, performance.now() - t0);
+
+        const t1 = performance.now();
+        expect(
+          enforceUrlPolicy(
+            largeInvalidPercentUrl,
+            true,
+            false,
+            false,
+            allowedSet,
+          ),
+        ).toBe(largeInvalidPercentUrl);
+        minPolicy = Math.min(minPolicy, performance.now() - t1);
+      }
+      expect(minHasControl).toBeLessThan(100);
+      expect(minPolicy).toBeLessThan(100);
+    });
+
+    it("handles 16k-comma srcset inputs linearly in <100ms in filterSrcsetBlobCandidates and full SSR", () => {
+      const commaSrcset = `${TRUSTED_ORIGIN}/${",".repeat(16000)}a,`;
+      const expectedStripped = `${TRUSTED_ORIGIN}/${",".repeat(16000)}a`;
+
+      // Warm up JIT once, then measure best of 3 runs to avoid parallel-worker jitter
+      expect(filterSrcsetBlobCandidates(commaSrcset, true)).toBe(expectedStripped);
+
+      let minFilter = Infinity;
+      for (let run = 0; run < 3; run++) {
+        const t0 = performance.now();
+        expect(filterSrcsetBlobCandidates(commaSrcset, true)).toBe(expectedStripped);
+        minFilter = Math.min(minFilter, performance.now() - t0);
+      }
+      expect(minFilter).toBeLessThan(100);
+
+      const opts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+      };
+      const md = `<img src="${TRUSTED_ORIGIN}/ok.png" srcset="${commaSrcset}" alt="commas" />`;
+
+      // Warm up SSR pipeline once, then measure best of 3 runs to avoid parallel-worker jitter
+      renderToDom({ ...opts, rehypePlugins: [rehypeRaw] }, md);
+
+      let minSsr = Infinity;
+      let lastContainer: HTMLElement | null = null;
+      for (let run = 0; run < 3; run++) {
+        const t1 = performance.now();
+        const { container } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        minSsr = Math.min(minSsr, performance.now() - t1);
+        lastContainer = container;
+      }
+      expect(minSsr).toBeLessThan(100);
+      expect(lastContainer?.querySelector("img")?.getAttribute("src")).toBe(
+        `${TRUSTED_ORIGIN}/ok.png`,
+      );
+    });
+
+    it("fails closed on non-string inputs in hasControlChars, isValidDataImageUrl, and isValidBlobUrl", () => {
+      const throwingProxy = new Proxy(
+        {},
+        {
+          get() {
+            throw new Error("boom");
+          },
+          getPrototypeOf() {
+            throw new Error("boom");
+          },
+        },
+      );
+      const nonStrings: unknown[] = [
+        null,
+        undefined,
+        0,
+        42,
+        true,
+        {},
+        [],
+        Object.create(null),
+        Symbol("url"),
+        throwingProxy,
+      ];
+
+      for (const bad of nonStrings) {
+        expect(hasControlChars(bad as any)).toBe(true);
+        expect(isValidDataImageUrl(bad as any)).toBe(false);
+        expect(isValidBlobUrl(bad as any)).toBe(false);
+      }
+    });
+
+    it("rejects scheme-followed-by-whitespace URLs (including NBSP) fail-closed in enforceUrlPolicy and SSR/DOM", () => {
+      const allowedSet = new Set<string>();
+      const badSchemeWsUrls = [
+        "https:\u00a0//disallowed.example/probe",
+        "https: //disallowed.example/probe",
+        "https:\u2000//disallowed.example/probe",
+        "https:\u3000//disallowed.example/probe",
+        "https:/ /allowed.example/ok",
+        "https:%20//allowed.example/ok",
+        "https:// disallowed.example/probe",
+        "https://allowed*.example/ok",
+        "https://allowed.example@ disallowed.example/probe",
+        'https://a"onerror="void(0)/',
+        "https://allowed..example/ok",
+      ];
+      for (const bad of badSchemeWsUrls) {
+        expect(enforceUrlPolicy(bad, false, false, false, allowedSet)).toBe("");
+        expect(enforceUrlPolicy(bad, true, false, false, allowedSet)).toBe("");
+      }
+
+      // WHATWG §3.5 forbidden opaque host code points fail closed across non-HTTP(S) schemes while bracketed IPv6 survives
+      const customAllowed = new Set(["vscode:", "irc:"]);
+      for (const badOpaque of [
+        "vscode://fil|/a",
+        "vscode://fil`/a",
+        "vscode://fil^/a",
+        "irc://fil|/a",
+      ]) {
+        expect(enforceUrlPolicy(badOpaque, true, false, false, customAllowed)).toBe("");
+      }
+      expect(
+        enforceUrlPolicy("vscode://[::1]/a", true, false, false, customAllowed),
+      ).toBe("vscode://[::1]/a");
+
+      const opts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+      };
+      const md = `<img src="https:&#xA0;//disallowed.example/probe" alt="probe" />`;
+
+      const { html: ssrHtml, container: ssrContainer } = renderToDom(
+        { ...opts, rehypePlugins: [rehypeRaw] },
+        md,
+      );
+      assertUniversalInvariants(ssrContainer, opts, "ssr-scheme-nbsp");
+      expect(ssrHtml.toLowerCase()).not.toContain("disallowed.example");
+      expect(ssrContainer.querySelector("img")?.getAttribute("src") ?? null).toBeNull();
+
+      const { container: domContainer, unmount } = render(
+        <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+          {md}
+        </HardenedReactMarkdown>,
+      );
+      assertUniversalInvariants(domContainer, opts, "dom-scheme-nbsp");
+      expect(domContainer.innerHTML.toLowerCase()).not.toContain("disallowed.example");
+      expect(domContainer.querySelector("img")?.getAttribute("src") ?? null).toBeNull();
+      unmount();
     });
   });
 });

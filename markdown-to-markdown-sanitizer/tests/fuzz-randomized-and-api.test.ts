@@ -3,7 +3,7 @@ import path from "path";
 import { describe, expect, test } from "vitest";
 import { commonmarkEscape, MarkdownSanitizer } from "../src/index";
 import { HtmlSanitizer } from "../src/html-sanitizer";
-import { UrlNormalizer } from "../src/url-normalizer";
+import { hasControlChars, UrlNormalizer } from "../src/url-normalizer";
 import {
   ALLOWED_IMAGE_PREFIXES,
   ALLOWED_LINK_PREFIXES,
@@ -930,6 +930,156 @@ describe("Structured Fuzzing: Randomized Documents, Corpus Mutations, and Public
       expect(ipv6Sanitizer.sanitize("[bs](http://evil.com\\@%5B::1%5D/a)")).toBe(
         "[bs](#)\n",
       );
+    });
+
+    test("normalizes lone UTF-16 surrogates cleanly without parse5/JSDOM errors while preserving valid surrogate pairs", () => {
+      const loneSurrogateCases: Array<[string, string]> = [
+        ["adjacent-low-surrogates", "hello \uDC00\uDC00 world"],
+        ["pruned-code-between-low-surrogates", "hello \uDC00<code> </code>\uDC00 world"],
+        ["adjacent-high-surrogates", "hello \uD800\uD800 world"],
+      ];
+
+      for (const [mode, sanitizer] of sanitizers) {
+        for (const [name, input] of loneSurrogateCases) {
+          const pass1 = sanitizer.sanitize(input);
+          expect(pass1).toContain("hello");
+          expect(pass1).toContain("world");
+          expect(pass1).toContain("\uFFFD");
+          assertAllRenderersSafe(pass1, `surrogate-p1 | ${mode} | ${name}`, mode);
+
+          const pass2 = sanitizer.sanitize(pass1);
+          expect(pass2).toBe(pass1);
+          assertAllRenderersSafe(pass2, `surrogate-p2 | ${mode} | ${name}`, mode);
+        }
+
+        const emojiInput = "🚀 Launch";
+        const emojiPass1 = sanitizer.sanitize(emojiInput);
+        expect(emojiPass1).toBe("🚀 Launch\n");
+        expect(sanitizer.sanitize(emojiPass1)).toBe("🚀 Launch\n");
+        assertAllRenderersSafe(emojiPass1, `surrogate-emoji | ${mode}`, mode);
+      }
+
+      const normalizer = new UrlNormalizer({
+        defaultOrigin: "https://example.com",
+        allowedLinkPrefixes: ALLOWED_LINK_PREFIXES,
+        allowedImagePrefixes: ALLOWED_IMAGE_PREFIXES,
+      });
+      const htmlSanitizer = new HtmlSanitizer(normalizer);
+
+      const htmlLow = htmlSanitizer.sanitizeHtml("<p>hello \uDC00\uDC00 world</p>");
+      expect(htmlLow).toContain("hello");
+      expect(htmlLow).toContain("world");
+      expect(htmlLow).toContain("\uFFFD\uFFFD");
+
+      const htmlHigh = htmlSanitizer.sanitizeHtml("<p>hello \uD800\uD800 world</p>");
+      expect(htmlHigh).toContain("hello");
+      expect(htmlHigh).toContain("world");
+      expect(htmlHigh).toContain("\uFFFD\uFFFD");
+
+      const htmlEmoji = htmlSanitizer.sanitizeHtml("<p>🚀 Launch</p>");
+      expect(htmlEmoji).toBe("<p>🚀 Launch</p>\n");
+
+      const domLow = htmlSanitizer.sanitizeHtmlToDom("<p>hello \uDC00\uDC00 world</p>");
+      expect(domLow?.textContent).toBe("hello \uFFFD\uFFFD world");
+    });
+
+    test("rejects raw/percent-encoded control/bidi/BOM chars and Scroll-to-Text-Fragment directives in linear time", () => {
+      const normalizer = new UrlNormalizer({
+        defaultOrigin: "https://allowed.example",
+        allowedLinkPrefixes: ["https://allowed.example/"],
+        allowedImagePrefixes: ["https://allowed.example/"],
+      });
+
+      const blockedHrefCases = [
+        "https://allowed.example/ok\u0000",
+        "https://allowed.example/ok\u000b",
+        "\u000bhttps://allowed.example/ok",
+        "https://allowed.example/ok/%00",
+        "https://allowed.example/ok/%0d%0a",
+        "https://allowed.example/ok/%e2%80%ae",
+        "https://allowed.example/ok/%ef%bb%bf",
+        "https://allowed.example/ok/\u202e",
+        "https://allowed.example/ok/\ufeff",
+        "\ufeffhttps://allowed.example/ok",
+        "https://allowed.example/ok/%c2%85",
+        "#section\u0000",
+        "#section%00",
+        "#section%0d%0a",
+        "#section%e2%80%ae",
+        "#section%ef%bb%bf",
+        "#section\u202e",
+        "#section\ufeff",
+        "#:~:text=secret",
+        "#%3a%7e%3atext=secret",
+        "#%3a~%3atext=secret",
+        "https://allowed.example/ok/#:~:text=secret",
+        "https://allowed.example/ok/#%3a%7e%3atext=secret",
+        "https:\u00a0//disallowed.example/probe",
+        "https:\u3000//disallowed.example/probe",
+        "https: //disallowed.example/probe",
+        "https:/ /allowed.example/ok",
+        "https:%20//allowed.example/ok",
+        "https:// disallowed.example/probe",
+        "https://allowed*.example/ok",
+        "https://allowed.example@ disallowed.example/probe",
+      ];
+
+      for (const badUrl of blockedHrefCases) {
+        expect(normalizer.sanitizeUrl(badUrl, "href"), `blocked href ${JSON.stringify(badUrl)}`).toBe("#");
+      }
+
+      expect(normalizer.sanitizeUrl("https://allowed.example/ok/%00.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https://allowed.example/ok/#:~:text=secret", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https:\u00a0//disallowed.example/probe.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https:\u3000//disallowed.example/probe.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https:/ /allowed.example/ok.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https:%20//allowed.example/ok.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https:// disallowed.example/probe.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https://allowed*.example/ok.png", "src")).toBe("/forbidden");
+      expect(normalizer.sanitizeUrl("https://allowed.example@ disallowed.example/probe.png", "src")).toBe("/forbidden");
+
+      // Normal URLs and standard fragments remain preserved
+      expect(normalizer.sanitizeUrl("https://allowed.example/ok", "href")).toBe(
+        "https://allowed.example/ok",
+      );
+      expect(normalizer.sanitizeUrl(" https://allowed.example/ok ", "href")).toBe(
+        "https://allowed.example/ok",
+      );
+      expect(normalizer.sanitizeUrl("https://allowed.example/ok#section-1", "href")).toBe(
+        "https://allowed.example/ok#section-1",
+      );
+      expect(normalizer.sanitizeUrl("#section-1", "href")).toBe("#section-1");
+      expect(normalizer.sanitizeUrl("https://allowed.example/ok/a^b", "href")).toBe(
+        "https://allowed.example/ok/a%5Eb",
+      );
+      expect(normalizer.sanitizeUrl("#a^b", "href")).toBe("#a%5Eb");
+
+      // Zero-throw RFC 3629 UTF-8 percent-decoder runs linearly on 10KB invalid %ff
+      const invalidPct10kb = "%ff".repeat(3400);
+      const start = performance.now();
+      expect(hasControlChars(invalidPct10kb)).toBe(false);
+      expect(performance.now() - start).toBeLessThan(100);
+
+      // Non-string inputs fail closed without throwing
+      const throwingProxy = new Proxy(
+        {},
+        {
+          get() {
+            throw new Error("boom");
+          },
+        },
+      );
+      for (const badInput of [
+        null,
+        undefined,
+        0,
+        {},
+        Object.create(null),
+        Symbol("x"),
+        throwingProxy,
+      ]) {
+        expect(hasControlChars(badInput as unknown as string)).toBe(true);
+      }
     });
   });
 });

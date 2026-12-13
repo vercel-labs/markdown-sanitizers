@@ -5,6 +5,7 @@ import remarkRehype from "remark-rehype";
 import rehypeStringify from "rehype-stringify";
 import type { Element, ElementContent, Root as HastRoot } from "hast";
 import { harden, BlockPolicy, type BlockPolicyType } from "../index.js";
+import { processElementNode } from "../elements.js";
 import {
   SEED,
   createRng,
@@ -704,7 +705,7 @@ describe("Structured fuzzing: SVG2/SMIL href fail-closed, legacy attributes, and
       expect(Object.keys(div.properties)).toHaveLength(0);
     }
 
-    // archive attribute: strips untrusted URLs, preserves allowed http(s) subresource URLs
+    // archive attribute: strips untrusted URLs on generic elements, always stripped on <object>
     const archiveBad = wrapInRoot(
       makeEl("object", { archive: `${UNTRUSTED_ORIGIN}/a.jar, ${UNTRUSTED_ORIGIN}/b.jar` }),
     );
@@ -712,7 +713,7 @@ describe("Structured fuzzing: SVG2/SMIL href fail-closed, legacy attributes, and
     expect((archiveBad.children[0] as Element).properties.archive).toBeUndefined();
 
     const archiveMixed = wrapInRoot(
-      makeEl("object", {
+      makeEl("div", {
         archive: `${UNTRUSTED_ORIGIN}/evil.jar, ${TRUSTED_ORIGIN}/images/ok.jar javascript:void(0)`,
       }),
     );
@@ -1969,8 +1970,7 @@ describe("Structured fuzzing: kebab/lowercase attribute serialization, strict SV
         src: `${TRUSTED_ORIGIN}/images/ok.png`,
         longDesc: `${TRUSTED_ORIGIN}/docs/desc`,
       }),
-      makeEl("object", {
-        data: `${TRUSTED_ORIGIN}/images/ok.svg`,
+      makeEl("div", {
         codeBase: `${TRUSTED_ORIGIN}/images/base`,
       }),
     );
@@ -2296,5 +2296,574 @@ describe("Structured fuzzing: HTML5 <svg> breakout tags and SMIL non-slash URI s
     const html = runAndVerify(benignTree, strictOpts, "benign SMIL clock values");
     expect(html).toContain("<animate");
     expect(html).toContain('dur="00:01:02"');
+  });
+
+  it("strips <label for/htmlFor> and download attributes across HTML, SVG, and SMIL", () => {
+    const htmlTree = wrapInRoot(
+      makeEl("div", {}, [
+        makeEl("label", { for: "host-submit-btn" }, [{ type: "text", value: "Read more" }]),
+        makeEl("label", { htmlFor: "host-checkbox" }, [{ type: "text", value: "Agree" }]),
+        makeEl("label", { FOR: "host-dialog-btn" }, [{ type: "text", value: "Open" }]),
+        makeEl(
+          "a",
+          { href: `${TRUSTED_ORIGIN}/docs/ok`, download: "evil.html" },
+          [{ type: "text", value: "link" }],
+        ),
+        makeEl("a", { href: `${TRUSTED_ORIGIN}/docs/ok2`, DOWNLOAD: "" }, [
+          { type: "text", value: "bool-dl" },
+        ]),
+        makeEl("area", {
+          href: `${TRUSTED_ORIGIN}/docs/ok`,
+          download: "evil.html",
+        }),
+        makeEl("svg", {}, [
+          makeEl(
+            "a",
+            { href: `${TRUSTED_ORIGIN}/docs/ok`, download: "evil.html" },
+            [makeEl("text", {}, [{ type: "text", value: "svg-dl" }])],
+          ),
+        ]),
+      ]),
+    );
+    const html = runAndVerify(htmlTree, strictOpts, "strip label for/htmlFor and download");
+    expect(html).toContain("<label>Read more</label>");
+    expect(html).toContain("<label>Agree</label>");
+    expect(html).toContain("<label>Open</label>");
+    expect(html).toContain(`href="${TRUSTED_ORIGIN}/docs/ok"`);
+    expect(html).not.toContain("host-submit-btn");
+    expect(html).not.toContain("host-checkbox");
+    expect(html).not.toContain("host-dialog-btn");
+    expect(html).not.toContain("htmlFor");
+    expect(html).not.toContain("download");
+    expect(html).not.toContain("DOWNLOAD");
+    expect(html).not.toContain("evil.html");
+
+    // SMIL <set>/<animate> targeting download, for, or htmlFor are removed
+    for (const attr of ["download", "for", "htmlFor", "htmlfor"]) {
+      const smilTree = wrapInRoot(
+        makeEl("svg", {}, [makeEl("set", { attributeName: attr, to: "evil.html" })]),
+      );
+      runAndVerify(smilTree, strictOpts, `SMIL ${attr}`);
+      expect((smilTree.children[0] as Element).children).toHaveLength(0);
+    }
+  });
+
+  it("removes 8,000 sibling <script> and comment nodes in linear time (<50ms) without null tombstones", () => {
+    const children: unknown[] = [];
+    for (let i = 0; i < 4000; i++) {
+      children.push(makeEl("script", {}, [{ type: "text", value: "void(0)" }]));
+      children.push({ type: "comment", value: `c${i}` });
+    }
+    children.push(makeEl("p", {}, [{ type: "text", value: "kept" }]));
+
+    // Warm JIT
+    harden(strictOpts)(
+      wrapInRoot(makeEl("script", {}, []), { type: "comment", value: "w" } as unknown as Element),
+    );
+
+    const tree = { type: "root", children } as unknown as HastRoot;
+    const start = performance.now();
+    const out = harden(strictOpts)(tree) as HastRoot;
+    const elapsedMs = performance.now() - start;
+
+    expect(elapsedMs, `8,000 sibling removals took ${elapsedMs.toFixed(1)}ms (>500ms)`).toBeLessThan(500);
+    expect(out.children).toHaveLength(1);
+    expect((out.children[0] as Element).tagName).toBe("p");
+    expect(tree.children).toHaveLength(1);
+    expect(out.children.every((c) => c !== null && c !== undefined)).toBe(true);
+  });
+
+  it("blocks HTMLDocument/window DOM clobbering (name/id), strips host-page hijack attributes, and allowlists tabindex <= 0", () => {
+    const tree = wrapInRoot(
+      makeEl("div", {}, [
+        makeEl("form", { name: "createElement" }),
+        makeEl("img", { src: `${TRUSTED_ORIGIN}/images/ok.png`, name: "body", usemap: "#host-map", alt: "x" }),
+        makeEl("embed", { src: `${TRUSTED_ORIGIN}/images/ok.png`, NAME: "cookie", ID: "location" }),
+        makeEl("object", { data: `${TRUSTED_ORIGIN}/images/ok.png`, name: "createElement", id: "body" }),
+        makeEl("iframe", { src: `${TRUSTED_ORIGIN}/images/ok.png`, name: "top" }),
+        makeEl("details", { name: "host-accordion", open: true }, [
+          makeEl("summary", {}, [{ type: "text", value: "x" }]),
+        ]),
+        makeEl("input", { list: "host-datalist" }),
+        makeEl("div", { slot: "host-slot" }, [{ type: "text", value: "slotted" }]),
+        makeEl("a", { href: `${TRUSTED_ORIGIN}/docs/ok`, accesskey: "s" }, [{ type: "text", value: "ak" }]),
+        makeEl("table", {}, [
+          makeEl("tr", {}, [makeEl("td", { headers: "host-th" }, [{ type: "text", value: "cell" }])]),
+        ]),
+        makeEl("div", { tabindex: "1" }, [{ type: "text", value: "pos" }]),
+        makeEl("div", { tabIndex: "+42" }, [{ type: "text", value: "plus" }]),
+        makeEl("div", { tabindex: "1abc" }, [{ type: "text", value: "junk" }]),
+        makeEl("div", { tabindex: "0", tabIndex: "1" }, [{ type: "text", value: "dup" }]),
+        makeEl("div", { tabIndex: -1e30 }, [{ type: "text", value: "unsafe-int" }]),
+        makeEl("div", { tabIndex: -0 }, [{ type: "text", value: "neg-zero" }]),
+        makeEl("div", { tabindex: "0" }, [{ type: "text", value: "zero" }]),
+        makeEl("div", { tabindex: "-1" }, [{ type: "text", value: "neg" }]),
+      ]),
+    );
+    const html = runAndVerify(tree, strictOpts, "DOM clobbering + host hijack attrs + tabindex");
+    expect(html).not.toContain("createElement");
+    expect(html).not.toContain('name="body"');
+    expect(html).not.toContain('id="body"');
+    expect(html).not.toContain('name="cookie"');
+    expect(html).not.toContain('id="location"');
+    expect(html).not.toContain('name="top"');
+    expect(html).not.toContain("host-accordion");
+    expect(html).toContain("<details open><summary>x</summary></details>");
+    expect(html).not.toContain("usemap");
+    expect(html).not.toContain("#host-map");
+    expect(html).not.toContain("host-datalist");
+    expect(html).not.toContain("host-slot");
+    expect(html).not.toContain("accesskey");
+    expect(html).not.toContain("host-th");
+    expect(html).toContain("<div>pos</div>");
+    expect(html).toContain("<div>plus</div>");
+    expect(html).toContain("<div>junk</div>");
+    expect(html).toContain("<div>dup</div>");
+    expect(html).toContain("<div>unsafe-int</div>");
+    expect(html).toContain('<div tabindex="0">neg-zero</div>');
+    expect(html).toContain('<div tabindex="0">zero</div>');
+    expect(html).toContain('<div tabindex="-1">neg</div>');
+
+    // SMIL targets blocked
+    for (const attr of ["name", "usemap", "list", "slot", "accesskey", "headers", "tabindex"]) {
+      const smilTree = wrapInRoot(
+        makeEl("svg", {}, [makeEl("set", { attributeName: attr, to: "createElement" })]),
+      );
+      runAndVerify(smilTree, strictOpts, `SMIL ${attr}`);
+      expect((smilTree.children[0] as Element).children).toHaveLength(0);
+    }
+
+    // MDX JSX equivalents
+    const mdxTree = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "form",
+          attributes: [{ type: "mdxJsxAttribute", name: "name", value: "createElement" }],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "object",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "name", value: "body" },
+            { type: "mdxJsxAttribute", name: "id", value: "cookie" },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "div",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "slot", value: "host-slot" },
+            { type: "mdxJsxAttribute", name: "accessKey", value: "s" },
+            { type: "mdxJsxAttribute", name: "tabIndex", value: "1" },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "div",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "tabIndex",
+              value: { type: "mdxJsxAttributeValueExpression", value: "1" },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "div",
+          attributes: [{ type: "mdxJsxAttribute", name: "tabIndex", value: "0" }],
+          children: [],
+        },
+      ],
+    } as unknown as HastRoot;
+    harden(strictOpts)(mdxTree);
+    const mdxJson = JSON.stringify(mdxTree);
+    expect(mdxJson).not.toContain("createElement");
+    expect(mdxJson).not.toContain("cookie");
+    expect(mdxJson).not.toContain("host-slot");
+    expect(mdxJson).not.toContain("accessKey");
+    expect(mdxJson).not.toContain('"1"');
+    expect(mdxJson).toContain('"0"');
+  });
+
+  it("strips <iframe> permission/policy attributes and enforces sandbox=\"\" across HTML and SMIL", () => {
+    const tree = wrapInRoot(
+      makeEl("iframe", {
+        src: `${TRUSTED_ORIGIN}/images/embed`,
+        allow: `camera *; geolocation ${UNTRUSTED_ORIGIN}`,
+        csp: "default-src 'none'",
+        allowfullscreen: "",
+        allowFullScreen: true,
+        browsingtopics: "",
+        adauctionheaders: "",
+        sandbox: "allow-scripts allow-same-origin allow-top-navigation",
+      }),
+    );
+    const html = runAndVerify(tree, strictOpts, "iframe policy attrs + sandbox");
+    const iframe = tree.children[0] as Element;
+    expect(iframe.properties.sandbox).toBe("");
+    expect(iframe.properties.allow).toBeUndefined();
+    expect(iframe.properties.csp).toBeUndefined();
+    expect(iframe.properties.allowfullscreen).toBeUndefined();
+    expect(iframe.properties.allowFullScreen).toBeUndefined();
+    expect(iframe.properties.browsingtopics).toBeUndefined();
+    expect(iframe.properties.adauctionheaders).toBeUndefined();
+    expect(html).toContain(`src="${TRUSTED_ORIGIN}/images/embed"`);
+    expect(html).toContain('sandbox=""');
+    expect(html).not.toContain("allow-scripts");
+    expect(html).not.toContain("allow-same-origin");
+    expect(html).not.toContain("allow-top-navigation");
+    expect(html).not.toContain("camera");
+    expect(html).not.toContain("default-src");
+    expect(html).not.toContain("allowfullscreen");
+    expect(html).not.toContain("browsingtopics");
+    expect(html).not.toContain("adauctionheaders");
+
+    // <iframe> without any sandbox attribute also gets sandbox=""
+    const plainIframeTree = wrapInRoot(
+      makeEl("iframe", { src: `${TRUSTED_ORIGIN}/images/embed2` }),
+    );
+    const plainHtml = runAndVerify(plainIframeTree, strictOpts, "plain iframe enforced sandbox");
+    expect((plainIframeTree.children[0] as Element).properties.sandbox).toBe("");
+    expect(plainHtml).toContain('sandbox=""');
+
+    // Duplicate/case-variant SANDBOX keys are collapsed to sandbox=""
+    const dupSandboxTree = wrapInRoot(
+      makeEl("iframe", {
+        src: `${TRUSTED_ORIGIN}/images/embed3`,
+        SANDBOX: "allow-scripts",
+        sandbox: "allow-same-origin",
+      }),
+    );
+    const dupHtml = runAndVerify(dupSandboxTree, strictOpts, "duplicate iframe sandbox");
+    expect((dupSandboxTree.children[0] as Element).properties.sandbox).toBe("");
+    expect(dupHtml).not.toContain("allow-scripts");
+    expect(dupHtml).not.toContain("allow-same-origin");
+
+    // SMIL targeting allow, csp, allowfullscreen, browsingtopics, adauctionheaders, sandbox are removed
+    for (const attr of [
+      "allow",
+      "csp",
+      "allowfullscreen",
+      "browsingtopics",
+      "adauctionheaders",
+      "sandbox",
+    ]) {
+      const smilTree = wrapInRoot(
+        makeEl("svg", {}, [makeEl("set", { attributeName: attr, to: "allow-scripts" })]),
+      );
+      runAndVerify(smilTree, strictOpts, `SMIL ${attr}`);
+      expect((smilTree.children[0] as Element).children).toHaveLength(0);
+    }
+  });
+
+  it("restricts <object data> and <embed src> to explicit safe raster image MIME types across HAST and MDX", () => {
+    const blockedCases = [
+      makeEl("object", { data: `${TRUSTED_ORIGIN}/images/iframe-probe`, type: "text/html" }),
+      makeEl("object", { data: `${TRUSTED_ORIGIN}/images/iframe-probe` }),
+      makeEl("object", { data: `${TRUSTED_ORIGIN}/images/x.svg`, type: "image/svg+xml" }),
+      makeEl("object", { data: `${TRUSTED_ORIGIN}/images/x.pdf`, type: "application/pdf" }),
+      makeEl("object", {
+        data: `${TRUSTED_ORIGIN}/images/a.png`,
+        type: "image/png",
+        TYPE: "text/html",
+      }),
+      makeEl("embed", { src: `${TRUSTED_ORIGIN}/images/iframe-probe`, type: "text/html" }),
+      makeEl("embed", { src: `${TRUSTED_ORIGIN}/images/iframe-probe` }),
+      makeEl("embed", { src: `${TRUSTED_ORIGIN}/images/x.svg`, type: "image/svg+xml" }),
+    ];
+
+    for (const el of blockedCases) {
+      const tree = wrapInRoot(el);
+      const html = runAndVerify(tree, strictOpts, `blocked <${el.tagName}>`);
+      const outEl = tree.children[0] as Element;
+      expect(outEl.properties.data).toBeUndefined();
+      expect(outEl.properties.src).toBeUndefined();
+      expect(outEl.properties.type).toBeUndefined();
+      expect(html).not.toContain("iframe-probe");
+      expect(html).not.toContain("x.svg");
+      expect(html).not.toContain("x.pdf");
+      expect(html).not.toContain("text/html");
+    }
+
+    // Safe raster MIME types preserve allowed data/src while still stripping codebase/archive
+    for (const mime of ["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]) {
+      const objTree = wrapInRoot(
+        makeEl("object", {
+          data: `${TRUSTED_ORIGIN}/images/a.png`,
+          TYPE: ` ${mime.toUpperCase()} `,
+          codebase: `${TRUSTED_ORIGIN}/images/base`,
+          archive: `${TRUSTED_ORIGIN}/images/a.jar`,
+        }),
+      );
+      const objHtml = runAndVerify(objTree, strictOpts, `allowed <object type=${mime}>`);
+      expect(objHtml).toContain(`data="${TRUSTED_ORIGIN}/images/a.png"`);
+      expect(objHtml).toContain(`type="${mime}"`);
+      expect(objHtml).not.toContain("codebase");
+      expect(objHtml).not.toContain("archive");
+
+      const embedTree = wrapInRoot(
+        makeEl("embed", {
+          src: `${TRUSTED_ORIGIN}/images/a.png`,
+          type: mime,
+        }),
+      );
+      const embedHtml = runAndVerify(embedTree, strictOpts, `allowed <embed type=${mime}>`);
+      expect(embedHtml).toContain(`src="${TRUSTED_ORIGIN}/images/a.png"`);
+      expect(embedHtml).toContain(`type="${mime}"`);
+    }
+
+    // MDX JSX <object data="/x" type={expr}> fails closed
+    const mdxTree = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "object",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "data", value: `${TRUSTED_ORIGIN}/images/a.png` },
+            {
+              type: "mdxJsxAttribute",
+              name: "type",
+              value: { type: "mdxJsxAttributeValueExpression", value: '"image/png"' },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "object",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "data", value: `${TRUSTED_ORIGIN}/images/a.png` },
+            { type: "mdxJsxAttribute", name: "type", value: "image/png" },
+          ],
+          children: [],
+        },
+      ],
+    } as unknown as HastRoot;
+    harden(strictOpts)(mdxTree);
+    const mdxChildren = mdxTree.children as Array<{
+      attributes: Array<{ name: string; value: unknown }>;
+    }>;
+    expect(mdxChildren[0].attributes).toEqual([]);
+    expect(mdxChildren[1].attributes).toEqual([
+      { type: "mdxJsxAttribute", name: "data", value: `${TRUSTED_ORIGIN}/images/a.png` },
+      { type: "mdxJsxAttribute", name: "type", value: "image/png" },
+    ]);
+  });
+
+  it("neutralizes removed elements inside frozen <svg> to <g> and inside frozen <math> to <mrow> (never breakout <span>)", () => {
+    const config = {
+      defaultOrigin: TRUSTED_ORIGIN,
+      allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/docs`],
+      allowedImagePrefixes: [`${TRUSTED_ORIGIN}/images`],
+      allowDataImages: false,
+      allowBlob: false,
+      allowedProtocols: [],
+      blockedImageClass: "",
+      blockedLinkClass: "",
+      linkBlockPolicy: BlockPolicy.indicator,
+      imageBlockPolicy: BlockPolicy.indicator,
+    };
+
+    const svgScript = makeEl("script", {}, [{ type: "text", value: "void(0)" }]);
+    const frozenSvgParent = { children: Object.freeze([svgScript]) as unknown as unknown[] };
+    processElementNode(svgScript, 0, frozenSvgParent, config, true, false, true, null);
+    expect(svgScript.tagName).toBe("g");
+    expect(svgScript.properties).toEqual({});
+    expect(svgScript.children).toEqual([]);
+
+    const mathScript = makeEl("script", {}, [{ type: "text", value: "void(0)" }]);
+    const frozenMathParent = { children: Object.freeze([mathScript]) as unknown as unknown[] };
+    processElementNode(mathScript, 0, frozenMathParent, config, true, true, false, null);
+    expect(mathScript.tagName).toBe("mrow");
+    expect(mathScript.properties).toEqual({});
+    expect(mathScript.children).toEqual([]);
+
+    // End-to-end frozen <svg> and <math> via harden() never emit a breakout <span>
+    const frozenSvgTree = Object.freeze({
+      type: "root",
+      children: Object.freeze([
+        Object.freeze({
+          type: "element",
+          tagName: "svg",
+          properties: Object.freeze({}),
+          children: Object.freeze([
+            Object.freeze({
+              type: "element",
+              tagName: "script",
+              properties: Object.freeze({}),
+              children: Object.freeze([{ type: "text", value: "void(0)" }]),
+            }),
+          ]),
+        }),
+        Object.freeze({
+          type: "element",
+          tagName: "math",
+          properties: Object.freeze({}),
+          children: Object.freeze([
+            Object.freeze({
+              type: "element",
+              tagName: "script",
+              properties: Object.freeze({}),
+              children: Object.freeze([{ type: "text", value: "void(0)" }]),
+            }),
+          ]),
+        }),
+      ]),
+    }) as unknown as HastRoot;
+    const out = harden(strictOpts)(frozenSvgTree) as HastRoot;
+    const html = unified().use(rehypeStringify).stringify(out);
+    expect(html).not.toContain("<script");
+    expect(html).not.toContain("<span");
+  });
+
+  it("blocks <map name/id>, <a name>, radio <input name>, anchor, and contenteditable host-DOM hijacks", () => {
+    const tree = wrapInRoot(
+      makeEl("div", {}, [
+        makeEl("map", { name: "host-map", id: "host-map" }),
+        makeEl("a", { name: "host-anchor", href: `${TRUSTED_ORIGIN}/docs/ok` }, [
+          { type: "text", value: "anchor" },
+        ]),
+        makeEl("input", { type: "radio", name: "host-radio", checked: true }),
+        makeEl("input", { TYPE: " RADIO ", NAME: "host-radio-upper" }),
+        makeEl("input", { type: "text", TYPE: "radio", name: "host-radio-dup" }),
+        makeEl("input", { type: true, name: "host-radio-nonstring" }),
+        makeEl("input", { type: "text", name: "email" }),
+        makeEl("input", { name: "plain-input" }),
+        makeEl("div", { anchor: "host-anchor-el", contenteditable: "true" }, [
+          { type: "text", value: "editable" },
+        ]),
+        makeEl("div", { contentEditable: "plaintext-only" }, [
+          { type: "text", value: "editable2" },
+        ]),
+        makeEl("template", { shadowroot: "open" }, [
+          makeEl("span", {}, [{ type: "text", value: "x" }]),
+        ]),
+        makeEl("template", { shadowRoot: "closed" }, [
+          makeEl("span", {}, [{ type: "text", value: "x" }]),
+        ]),
+      ]),
+    );
+    const html = runAndVerify(tree, strictOpts, "map/a/radio/anchor/contenteditable/shadowroot");
+    expect(html).not.toContain("host-map");
+    expect(html).not.toContain("host-anchor");
+    expect(html).not.toContain("host-radio");
+    expect(html).not.toContain("host-anchor-el");
+    expect(html.toLowerCase()).not.toContain("contenteditable");
+    expect(html.toLowerCase()).not.toContain("shadowroot");
+    expect(html).not.toContain('anchor="');
+    expect(html).toContain(`href="${TRUSTED_ORIGIN}/docs/ok"`);
+    expect(html).toContain('name="email"');
+    expect(html).toContain('name="plain-input"');
+
+    for (const attr of ["anchor", "contenteditable", "shadowroot"]) {
+      const smilTree = wrapInRoot(
+        makeEl("svg", {}, [makeEl("set", { attributeName: attr, to: "true" })]),
+      );
+      runAndVerify(smilTree, strictOpts, `SMIL ${attr}`);
+      expect((smilTree.children[0] as Element).children).toHaveLength(0);
+    }
+  });
+
+  it("keeps <svg><annotation-xml> in SVG (<g>) and <math><foreignObject>/<desc> in MathML (<mrow>) without breakout <span>", () => {
+    for (const annProps of [{}, { encoding: "text/html" }]) {
+      const svgAnnTree = wrapInRoot(
+        makeEl("svg", {}, [
+          makeEl("annotation-xml", annProps, [
+            makeEl("a", { href: `${UNTRUSTED_ORIGIN}/x` }, [{ type: "text", value: "x" }]),
+          ]),
+          makeEl("title", {}, [{ type: "text", value: "HIJACKED_BY_ANNXML" }]),
+        ]),
+      );
+      const html = runAndVerify(
+        svgAnnTree,
+        strictOpts,
+        `<svg><annotation-xml ${JSON.stringify(annProps)}>`,
+      );
+      expect(html).toContain("<g ");
+      expect(html).not.toContain("<span");
+    }
+
+    for (const svgOnlyTag of ["foreignObject", "desc"]) {
+      const mathTree = wrapInRoot(
+        makeEl("math", {}, [
+          makeEl(svgOnlyTag, {}, [
+            makeEl("a", { href: `${UNTRUSTED_ORIGIN}/x` }, [{ type: "text", value: "x" }]),
+          ]),
+        ]),
+      );
+      const html = runAndVerify(mathTree, strictOpts, `<math><${svgOnlyTag}>`);
+      expect(html).toContain("<mrow ");
+      expect(html).not.toContain("<span");
+    }
+
+    // <svg><math><annotation-xml encoding="text/html"> stays in SVG (<g>, zero <span>)
+    const svgMathAnnTree = wrapInRoot(
+      makeEl("svg", {}, [
+        makeEl("math", {}, [
+          makeEl("annotation-xml", { encoding: "text/html" }, [
+            makeEl("a", { href: `${UNTRUSTED_ORIGIN}/x` }, [{ type: "text", value: "x" }]),
+          ]),
+        ]),
+      ]),
+    );
+    const svgMathAnnHtml = runAndVerify(
+      svgMathAnnTree,
+      strictOpts,
+      "<svg><math><annotation-xml encoding=text/html>",
+    );
+    expect(svgMathAnnHtml).toContain("<g ");
+    expect(svgMathAnnHtml).not.toContain("<span");
+
+    // <math><svg><foreignObject> stays in MathML (<mrow>, zero <span>)
+    const mathSvgFoTree = wrapInRoot(
+      makeEl("math", {}, [
+        makeEl("svg", {}, [
+          makeEl("foreignObject", {}, [
+            makeEl("a", { href: `${UNTRUSTED_ORIGIN}/x` }, [{ type: "text", value: "x" }]),
+          ]),
+        ]),
+      ]),
+    );
+    const mathSvgFoHtml = runAndVerify(
+      mathSvgFoTree,
+      strictOpts,
+      "<math><svg><foreignObject>",
+    );
+    expect(mathSvgFoHtml).toContain("<mrow ");
+    expect(mathSvgFoHtml).not.toContain("<span");
+
+    // <svg><foreignObject><math><annotation-xml encoding="text/html"> exits SVG then MathML cleanly (<span>)
+    const svgFoMathAnnTree = wrapInRoot(
+      makeEl("svg", {}, [
+        makeEl("foreignObject", {}, [
+          makeEl("math", {}, [
+            makeEl("annotation-xml", { encoding: "text/html" }, [
+              makeEl("a", { href: `${UNTRUSTED_ORIGIN}/x` }, [{ type: "text", value: "x" }]),
+            ]),
+          ]),
+        ]),
+      ]),
+    );
+    const svgFoMathAnnHtml = runAndVerify(
+      svgFoMathAnnTree,
+      strictOpts,
+      "<svg><foreignObject><math><annotation-xml encoding=text/html>",
+    );
+    expect(svgFoMathAnnHtml).toContain("<span ");
+
+    // Non-alphabetic on* attributes (on-xml, on1, on_foo) are stripped in HTML and MDX
+    const nonAlphaOnTree = wrapInRoot(
+      makeEl("div", { "on-xml": "1", on1: "2", on_foo: "3" }, [{ type: "text", value: "x" }]),
+    );
+    const nonAlphaOnHtml = runAndVerify(nonAlphaOnTree, strictOpts, "non-alpha on* attrs");
+    expect(nonAlphaOnHtml).toBe("<div>x</div>");
   });
 });

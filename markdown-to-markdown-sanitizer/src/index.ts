@@ -35,6 +35,7 @@ import {
   LINE_SEPARATOR_RE,
   MARKDOWN_SYNTAX_CHAR_RE,
   pickInlineCodeMarkers,
+  toWellFormedString,
   trimInlineDelimiterEdges,
   wrapInlineDelimiterSafely,
 } from "./markdown-formatting.js";
@@ -48,6 +49,144 @@ const STRIKETHROUGH_TAGS = new Set(["DEL", "S", "STRIKE"]);
 const PRE_TAGS = new Set(["PRE"]);
 const LINK_TAGS = new Set(["A"]);
 const LI_TAGS = new Set(["LI"]);
+const BLOCKQUOTE_TAGS = new Set(["BLOCKQUOTE"]);
+const SHOWDOWN_UNSAFE_CODE_RE = /<\/?code\b|\\</i;
+const PRE_OPEN_TAG_RE = /<pre\b/i;
+const PRE_CLOSE_TAG_RE = /<\/pre\b/i;
+const CODE_OPEN_TAG_RE = /<code\b/i;
+const CODE_CLOSE_TAG_RE = /<\/code\b/i;
+
+function hasShowdownPreCodeTag(code: string): boolean {
+  return (
+    (PRE_OPEN_TAG_RE.test(code) && CODE_OPEN_TAG_RE.test(code)) ||
+    (CODE_CLOSE_TAG_RE.test(code) && PRE_CLOSE_TAG_RE.test(code))
+  );
+}
+
+function escapeLeadingFrontmatter(markdown: string): string {
+  let i = 0;
+  while (i < markdown.length && /\s/.test(markdown[i])) {
+    i++;
+  }
+  if (markdown.startsWith("+++", i) || markdown.startsWith("---", i)) {
+    return markdown.slice(0, i) + "\\" + markdown.slice(i);
+  }
+  if (markdown.startsWith("«««", i)) {
+    return markdown.slice(0, i) + "&#xab;" + markdown.slice(i + 1);
+  }
+  return markdown;
+}
+
+function breakAutolinkLiteralsInSegment(seg: string): string {
+  // Break GFM/linkify post-unescape autolink triggers (//, www., mailto:, email)
+  // that extensions like remark-gfm otherwise linkify after backslash unescaping.
+  return seg
+    .replace(/\\\/(?=\\\/)/g, "\\/\u200B")
+    .replace(/(www)\\\./gi, "$1\u200B\\.")
+    .replace(/(mailto)\\:/gi, "$1\u200B\\:")
+    .replace(/(?<!\u200B)\\@(?=[A-Za-z0-9]|\\[_-])/g, "\u200B\\@");
+}
+
+function parseFencePrefix(
+  line: string,
+): { char: string; len: number; rest: string } | null {
+  let i = 0;
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === " " || ch === "\t" || ch === ">") {
+      i++;
+    } else {
+      break;
+    }
+  }
+  const fenceChar = line[i];
+  if (fenceChar !== "`" && fenceChar !== "~") {
+    return null;
+  }
+  let end = i;
+  while (end < line.length && line[end] === fenceChar) {
+    end++;
+  }
+  const len = end - i;
+  if (len < 3) {
+    return null;
+  }
+  return { char: fenceChar, len, rest: line.slice(end) };
+}
+
+function processLineOutsideInlineCode(
+  line: string,
+  codeOpenMark: string,
+  codeCloseMark: string,
+): string {
+  if (!codeOpenMark || !codeCloseMark || !line.includes(codeOpenMark)) {
+    return breakAutolinkLiteralsInSegment(line);
+  }
+  let out = "";
+  let pos = 0;
+  while (pos < line.length) {
+    const openIdx = line.indexOf(codeOpenMark, pos);
+    if (openIdx === -1) {
+      out += breakAutolinkLiteralsInSegment(line.slice(pos));
+      break;
+    }
+    if (openIdx > pos) {
+      out += breakAutolinkLiteralsInSegment(line.slice(pos, openIdx));
+    }
+    const closeIdx = line.indexOf(
+      codeCloseMark,
+      openIdx + codeOpenMark.length,
+    );
+    if (closeIdx === -1) {
+      out += line.slice(openIdx);
+      break;
+    }
+    const spanEnd = closeIdx + codeCloseMark.length;
+    out += line.slice(openIdx, spanEnd);
+    pos = spanEnd;
+  }
+  return out;
+}
+
+function breakCommonmarkAutolinkLiterals(
+  markdown: string,
+  codeOpenMark: string,
+  codeCloseMark: string,
+): string {
+  if (!markdown.includes("\\")) {
+    return markdown;
+  }
+  const lines = markdown.split("\n");
+  let openFenceChar = "";
+  let openFenceLen = 0;
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const fence = parseFencePrefix(line);
+    if (openFenceChar) {
+      if (
+        fence &&
+        fence.char === openFenceChar &&
+        fence.len >= openFenceLen &&
+        fence.rest.trim() === ""
+      ) {
+        openFenceChar = "";
+        openFenceLen = 0;
+      }
+      continue;
+    }
+    if (fence && (fence.char === "~" || !fence.rest.includes("`"))) {
+      openFenceChar = fence.char;
+      openFenceLen = fence.len;
+      continue;
+    }
+    lines[idx] = processLineOutsideInlineCode(
+      line,
+      codeOpenMark,
+      codeCloseMark,
+    );
+  }
+  return lines.join("\n");
+}
 
 export class MarkdownSanitizer {
   private options: SanitizeOptions;
@@ -99,7 +238,7 @@ export class MarkdownSanitizer {
           ? encoded.replace(/([*_])/g, "\\$1")
           : encoded;
       }
-      return defaultEscape(str);
+      return defaultEscape(str).replace(/^([ \t]*)(\+\+\+)/gm, "$1\\$2");
     };
 
     // ATX headings flattened to single line so <br> never splits a heading into a sibling paragraph
@@ -273,7 +412,7 @@ export class MarkdownSanitizer {
           : trimmedContent;
         return wrapInlineDelimiterSafely(
           safeContent,
-          "~",
+          "~~",
           node as unknown as DomLikeNode,
           this.hasCodeInDoc,
           this.codeOpenMark,
@@ -345,7 +484,11 @@ export class MarkdownSanitizer {
         !hasAncestor(node as unknown as DomLikeNode, PRE_TAGS),
       replacement: (content, node) => {
         const domNode = node as unknown as DomLikeNode;
-        if (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(content)) {
+        if (
+          (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(content)) ||
+          (!this.options.sanitizeForCommonmark &&
+            SHOWDOWN_UNSAFE_CODE_RE.test(content))
+        ) {
           return this.htmlToMarkdownProcessor.escape(
             content.replace(LINE_SEPARATOR_RE, " "),
           );
@@ -367,7 +510,11 @@ export class MarkdownSanitizer {
         const domNode = node as unknown as DomLikeNode;
         const code = domNode.textContent ?? "";
         if (!canUseFencedCodeBlock(domNode)) {
-          if (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(code)) {
+          if (
+            (hasAncestor(domNode, LINK_TAGS) && /[`\]<]/.test(code)) ||
+            (!this.options.sanitizeForCommonmark &&
+              SHOWDOWN_UNSAFE_CODE_RE.test(code))
+          ) {
             return this.htmlToMarkdownProcessor.escape(
               code.replace(LINE_SEPARATOR_RE, " "),
             );
@@ -377,6 +524,24 @@ export class MarkdownSanitizer {
             isInsideHeadedTableCell(domNode),
             this.codeOpenMark,
             this.codeCloseMark,
+          );
+        }
+
+        // Prevent non-CommonMark renderers (e.g. Showdown hashCodeTags,
+        // hashPreCodeTags, and backslashEscapesHTMLTags) from interpreting raw
+        // <code>, <pre><code>, or \< sequences before code block parsing.
+        if (
+          !this.options.sanitizeForCommonmark &&
+          ((hasAncestor(domNode, BLOCKQUOTE_TAGS) &&
+            SHOWDOWN_UNSAFE_CODE_RE.test(code)) ||
+            hasShowdownPreCodeTag(code))
+        ) {
+          return (
+            "\n\n" +
+            this.htmlToMarkdownProcessor.escape(
+              code.replace(LINE_SEPARATOR_RE, " "),
+            ) +
+            "\n\n"
           );
         }
 
@@ -410,6 +575,7 @@ export class MarkdownSanitizer {
     if (typeof markdown !== "string") {
       return "";
     }
+    markdown = toWellFormedString(markdown);
 
     // DoS protection: limit input size
     const rawMaxLength = this.options.maxMarkdownLength;
@@ -474,7 +640,15 @@ export class MarkdownSanitizer {
         this.escapeEmphasisInText = false;
       }
 
-      result = enforceInlineCodeBoundaries(result, openMark, closeMark);
+      if (this.options.sanitizeForCommonmark) {
+        result = breakCommonmarkAutolinkLiterals(result, openMark, closeMark);
+      }
+
+      result = enforceInlineCodeBoundaries(result, openMark, closeMark, 2);
+
+      if (!this.options.sanitizeForCommonmark) {
+        result = escapeLeadingFrontmatter(result);
+      }
 
       // Ensure trailing newline to match expected test output
       if (result && !result.endsWith("\n")) {

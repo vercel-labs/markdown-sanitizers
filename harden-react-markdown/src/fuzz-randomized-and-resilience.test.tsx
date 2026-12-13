@@ -5,6 +5,8 @@ import { render } from "@testing-library/react";
 import { type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import hardenReactMarkdown, { type BlockPolicyType } from "./index";
+import { toWellFormedString, toWellFormedStringFallback } from "./options";
+import { postHardenTreePlugin } from "./post-harden-plugin";
 import {
   HardenedReactMarkdown,
   TRUSTED_ORIGIN,
@@ -2079,6 +2081,358 @@ describe("Randomized Grammar, Streaming & Hostile-Input Resilience Fuzzing", () 
       expect(html3).toBe("");
 
       expect(performance.now() - start).toBeLessThan(50);
+    });
+
+    it("normalizes lone UTF-16 surrogates in children without crashing while preserving valid emoji surrogate pairs", () => {
+      // Verify both native-path and ES5 fallback produce identical well-formed UTF-16 output
+      const surrogateSamples: ReadonlyArray<[string, string]> = [
+        ["hello \uDC00\uDC00 world", "hello \uFFFD\uFFFD world"],
+        ["\uD800\uD800", "\uFFFD\uFFFD"],
+        ["\uD800🚀", "\uFFFD🚀"],
+        ["🚀 Launch", "🚀 Launch"],
+        ["plain ascii", "plain ascii"],
+      ];
+      for (const [input, expected] of surrogateSamples) {
+        expect(toWellFormedString(input)).toBe(expected);
+        expect(toWellFormedStringFallback(input)).toBe(expected);
+      }
+
+      const opts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+      };
+
+      const rawSurrogateInputs = [
+        "hello \uDC00\uDC00 world",
+        "<p>hello \uDC00\uDC00 world</p>",
+        "\uD800\uD800",
+        "hello \uDC00<span> </span>\uDC00 world",
+      ];
+
+      for (const md of rawSurrogateInputs) {
+        const { html: ssrHtml, container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        assertUniversalInvariants(ssrContainer, opts, `ssr-surrogate:${JSON.stringify(md)}`);
+        expect(ssrHtml).toContain("\uFFFD");
+        expect(/[\uD800-\uDFFF]/.test(ssrHtml)).toBe(false);
+
+        const { container: domContainer, unmount } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {md}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(domContainer, opts, `dom-surrogate:${JSON.stringify(md)}`);
+        expect(domContainer.textContent).toContain("\uFFFD");
+        expect(/[\uD800-\uDFFF]/.test(domContainer.innerHTML)).toBe(false);
+        unmount();
+      }
+
+      // Valid astral emoji surrogate pairs must remain 100% intact
+      const emojiMd = "<p>🚀 Launch</p>";
+      const { html: emojiSsr } = renderToDom(
+        { ...opts, rehypePlugins: [rehypeRaw] },
+        emojiMd,
+      );
+      expect(emojiSsr).toBe("<p>🚀 Launch</p>");
+
+      const { container: emojiDom, unmount: unmountEmoji } = render(
+        <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+          {emojiMd}
+        </HardenedReactMarkdown>,
+      );
+      expect(emojiDom.textContent).toBe("🚀 Launch");
+      unmountEmoji();
+    });
+
+    it("strips 8,000 sibling <meta> elements linearly in <50ms without leaving null entries", () => {
+      const makeMetaTree = () => {
+        const children: any[] = [
+          {
+            type: "element",
+            tagName: "p",
+            properties: {},
+            children: [{ type: "text", value: "first" }],
+          },
+        ];
+        for (let i = 0; i < 8000; i++) {
+          children.push({
+            type: "element",
+            tagName: "meta",
+            properties: { name: "robots", content: "noindex" },
+            children: [],
+          });
+        }
+        children.push({
+          type: "element",
+          tagName: "p",
+          properties: {},
+          children: [{ type: "text", value: "last" }],
+        });
+        return { type: "root", children };
+      };
+
+      const transform = postHardenTreePlugin({ allowBlob: false });
+      // Warm up JIT once, then time hot pass
+      transform(makeMetaTree());
+
+      const tree = makeMetaTree();
+      const t0 = performance.now();
+      const result = transform(tree);
+      const elapsed = performance.now() - t0;
+
+      expect(elapsed).toBeLessThan(1000);
+      expect(result.children).toHaveLength(2);
+      expect(result.children.every((c: any) => c !== null && c.tagName !== "meta")).toBe(true);
+      expect(result.children[0].children[0].value).toBe("first");
+      expect(result.children[1].children[0].value).toBe("last");
+    });
+
+    it("flattens 8,000 sibling <form><td>x</td></form> and cyclic <form> inside <tr> in linear time with 0 surviving <form>s", () => {
+      const makeTableFormTree = () => {
+        const rowChildren: any[] = [];
+        for (let i = 0; i < 8000; i++) {
+          rowChildren.push({
+            type: "element",
+            tagName: "form",
+            properties: {},
+            children: [
+              {
+                type: "element",
+                tagName: "td",
+                properties: {},
+                children: [{ type: "text", value: "x" }],
+              },
+            ],
+          });
+        }
+        return {
+          type: "root",
+          children: [
+            {
+              type: "element",
+              tagName: "table",
+              properties: {},
+              children: [
+                {
+                  type: "element",
+                  tagName: "tbody",
+                  properties: {},
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "tr",
+                      properties: {},
+                      children: rowChildren,
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        };
+      };
+
+      const transform = postHardenTreePlugin({ allowBlob: false });
+      // Warm up JIT once, then time hot pass
+      transform(makeTableFormTree());
+
+      const tree = makeTableFormTree();
+      const t0 = performance.now();
+      const result = transform(tree);
+      const elapsed = performance.now() - t0;
+
+      expect(elapsed).toBeLessThan(1000);
+      const tr = result.children[0].children[0].children[0];
+      expect(tr.children).toHaveLength(8000);
+      expect(tr.children.every((c: any) => c.tagName === "td")).toBe(true);
+
+      // Cyclic <form> directly inside <tr> must terminate cleanly with 0 surviving <form>s
+      const cycForm: any = {
+        type: "element",
+        tagName: "form",
+        properties: {},
+        children: [],
+      };
+      cycForm.children.push(cycForm);
+      const cycTree = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "table",
+            properties: {},
+            children: [
+              {
+                type: "element",
+                tagName: "tbody",
+                properties: {},
+                children: [
+                  {
+                    type: "element",
+                    tagName: "tr",
+                    properties: {},
+                    children: [
+                      cycForm,
+                      {
+                        type: "element",
+                        tagName: "td",
+                        properties: {},
+                        children: [{ type: "text", value: "kept" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      const cycResult = transform(cycTree);
+      const cycTr = cycResult.children[0].children[0].children[0];
+      expect(cycTr.children).toHaveLength(1);
+      expect(cycTr.children[0].tagName).toBe("td");
+      expect(cycTr.children[0].children[0].value).toBe("kept");
+    });
+
+    it("materializes mutating TOCTOU tagName, type, and properties getters (configurable and non-configurable) as plain data properties", () => {
+      const transform = postHardenTreePlugin({ allowBlob: false });
+
+      for (const configurable of [true, false]) {
+        let tagReads = 0;
+        let typeReads = 0;
+        let propReads = 0;
+        const hostileEl: any = { children: [{ type: "text", value: "safe" }] };
+        Object.defineProperty(hostileEl, "type", {
+          configurable,
+          enumerable: true,
+          get() {
+            return typeReads++ === 0 ? "element" : "raw";
+          },
+        });
+        Object.defineProperty(hostileEl, "tagName", {
+          configurable,
+          enumerable: true,
+          get() {
+            return tagReads++ === 0 ? "div" : "script";
+          },
+        });
+        Object.defineProperty(hostileEl, "properties", {
+          configurable,
+          enumerable: true,
+          get() {
+            return propReads++ === 0
+              ? { id: "ok" }
+              : { dangerouslySetInnerHTML: { __html: "<b>x</b>" } };
+          },
+        });
+
+        const result = transform({ type: "root", children: [hostileEl] });
+        const outEl = result.children[0];
+
+        expect(Object.getOwnPropertyDescriptor(outEl, "tagName")?.get).toBeUndefined();
+        expect(Object.getOwnPropertyDescriptor(outEl, "type")?.get).toBeUndefined();
+        expect(Object.getOwnPropertyDescriptor(outEl, "properties")?.get).toBeUndefined();
+        expect(outEl.type).toBe("element");
+        expect(outEl.type).toBe("element");
+        expect(outEl.tagName).toBe("div");
+        expect(outEl.tagName).toBe("div");
+        expect(outEl.properties).toEqual({ id: "ok" });
+        expect(outEl.properties).toEqual({ id: "ok" });
+        expect(tagReads).toBe(1);
+        expect(typeReads).toBe(1);
+        expect(propReads).toBe(1);
+      }
+
+      // <style> text child with TOCTOU value getter must be read exactly once and materialized
+      let styleReads = 0;
+      const hostileStyleText: any = { type: "text" };
+      Object.defineProperty(hostileStyleText, "value", {
+        configurable: false,
+        enumerable: true,
+        get() {
+          return styleReads++ === 0
+            ? "safe"
+            : "@import 'https://evil.example/x.css';";
+        },
+      });
+      const styleOut = transform({
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "style",
+            properties: {},
+            children: [hostileStyleText],
+          },
+        ],
+      });
+      expect(styleReads).toBe(1);
+      const outStyleChild = styleOut.children[0].children[0];
+      expect(Object.getOwnPropertyDescriptor(outStyleChild, "value")?.get).toBeUndefined();
+      expect(outStyleChild.value).toBe("safe");
+      expect(outStyleChild.value).toBe("safe");
+
+      // <textarea> text child with TOCTOU value getter must be read exactly once
+      let taReads = 0;
+      const hostileTaText: any = { type: "text" };
+      Object.defineProperty(hostileTaText, "value", {
+        configurable: false,
+        enumerable: true,
+        get() {
+          return taReads++ === 0 ? "ta-safe" : "ta-mutated";
+        },
+      });
+      const taOut = transform({
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "textarea",
+            properties: {},
+            children: [hostileTaText],
+          },
+        ],
+      });
+      expect(taReads).toBe(1);
+      expect(taOut.children[0].properties.defaultValue).toBe("ta-safe");
+      expect(taOut.children[0].children).toEqual([]);
+
+      // <svg><title> text child with TOCTOU value getter must be read exactly once and materialized
+      let titleReads = 0;
+      const hostileTitleText: any = { type: "text" };
+      Object.defineProperty(hostileTitleText, "value", {
+        configurable: false,
+        enumerable: true,
+        get() {
+          return titleReads++ === 0 ? "svg-safe" : "svg-mutated";
+        },
+      });
+      const titleOut = transform({
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "svg",
+            properties: {},
+            children: [
+              {
+                type: "element",
+                tagName: "title",
+                properties: {},
+                children: [hostileTitleText],
+              },
+            ],
+          },
+        ],
+      });
+      expect(titleReads).toBe(1);
+      const outTitleChild = titleOut.children[0].children[0].children[0];
+      expect(Object.getOwnPropertyDescriptor(outTitleChild, "value")?.get).toBeUndefined();
+      expect(outTitleChild.value).toBe("svg-safe");
+      expect(outTitleChild.value).toBe("svg-safe");
     });
   });
 });

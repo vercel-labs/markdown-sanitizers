@@ -10,6 +10,7 @@ import {
   separateAdjacentCodeNodes,
   unwrapRedundantWrappers,
 } from "./dom-helpers.js";
+import { toWellFormedString } from "./markdown-formatting.js";
 
 export type { DomLikeNode } from "./dom-helpers.js";
 export {
@@ -235,6 +236,7 @@ export class HtmlSanitizer {
       // 10KB limit
       return null;
     }
+    html = toWellFormedString(html);
 
     const customPurify = this.createPurify(true);
     let result: HTMLElement;
@@ -279,6 +281,7 @@ export class HtmlSanitizer {
       // 10KB limit
       return "";
     }
+    html = toWellFormedString(html);
 
     const customPurify = this.createPurify(true);
     let dom: HTMLElement;

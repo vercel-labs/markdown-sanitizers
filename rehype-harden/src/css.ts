@@ -16,6 +16,30 @@ function isCssIdentChar(ch: string): boolean {
   );
 }
 
+function appendSeparatedCssToken(
+  out: string,
+  token: string,
+  nextChar: string | undefined,
+): string {
+  const last = out.length > 0 ? out[out.length - 1] : "";
+  const prefix =
+    (last !== "" && isCssIdentChar(last)) ||
+    (last === ")" && token.length > 0 && isCssIdentChar(token[0]))
+      ? " "
+      : "";
+  const suffix =
+    nextChar !== undefined && isCssIdentChar(nextChar) ? " " : "";
+  return out + prefix + token + suffix;
+}
+
+function formatSafeCssUrlToken(transformed: string): string {
+  const safe =
+    transformed.includes("/*") || transformed.includes("*/")
+      ? transformed.replace(/\/\*/g, "/%2A").replace(/\*\//g, "%2A/")
+      : transformed;
+  return `url("${safe}")`;
+}
+
 function isHexDigit(ch: string): boolean {
   const code = ch.charCodeAt(0);
   return (
@@ -400,6 +424,14 @@ export function stripCssAtDirectivesLinear(css: string): string {
           }
           j++;
         }
+        if (
+          out.length > 0 &&
+          isCssIdentChar(out[out.length - 1]) &&
+          j < n &&
+          isCssIdentChar(css[j])
+        ) {
+          out += " ";
+        }
         i = j;
         continue;
       }
@@ -481,6 +513,9 @@ export function sanitizeCssImageSetsLinear(
   let result = "";
   let i = 0;
   let outerQuote: string | null = null;
+  let braceDepth = 0;
+  let pendingNonImageAtRule = false;
+  let nonImageAtRuleDepth = -1;
 
   while (i < n) {
     const ch = css[i];
@@ -492,6 +527,48 @@ export function sanitizeCssImageSetsLinear(
     }
     if (ch === '"' || ch === "'") {
       outerQuote = ch;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "@") {
+      if (
+        (lower.startsWith("@font-face", i) &&
+          (i + 10 >= n || !isCssIdentChar(lower[i + 10]))) ||
+        (lower.startsWith("@color-profile", i) &&
+          (i + 14 >= n || !isCssIdentChar(lower[i + 14])))
+      ) {
+        pendingNonImageAtRule = true;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      if (pendingNonImageAtRule) {
+        if (nonImageAtRuleDepth === -1) {
+          nonImageAtRuleDepth = braceDepth;
+        }
+        pendingNonImageAtRule = false;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) {
+        braceDepth--;
+      }
+      if (nonImageAtRuleDepth !== -1 && braceDepth < nonImageAtRuleDepth) {
+        nonImageAtRuleDepth = -1;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === ";") {
+      pendingNonImageAtRule = false;
       result += ch;
       i++;
       continue;
@@ -576,7 +653,7 @@ export function sanitizeCssImageSetsLinear(
             defaultOrigin,
             {
               isImage: true,
-              allowDataImages,
+              allowDataImages: allowDataImages && nonImageAtRuleDepth === -1,
               allowBlob: false,
             },
           );
@@ -597,7 +674,7 @@ export function sanitizeCssImageSetsLinear(
           const resToken = restWithoutType
             .split(/\s+/)
             .find((tok) => CSS_IMAGE_SET_RESOLUTION_RE.test(tok));
-          const parts = [`url("${transformed}")`];
+          const parts = [formatSafeCssUrlToken(transformed)];
           if (typeMatch) {
             parts.push(`type("${asciiToLowerCase(typeMatch[1])}")`);
           }
@@ -607,10 +684,15 @@ export function sanitizeCssImageSetsLinear(
           safeCandidates.push(parts.join(" "));
         }
 
-        result +=
+        const replacement =
           safeCandidates.length > 0
             ? `${fnName}(${safeCandidates.join(", ")})`
             : "none";
+        result = appendSeparatedCssToken(
+          result,
+          replacement,
+          css[closeParenIdx + 1],
+        );
         i = closeParenIdx + 1;
         continue;
       }
@@ -642,6 +724,9 @@ export function sanitizeCssUrlFunctionsLinear(
   let result = "";
   let i = 0;
   let outerQuote: string | null = null;
+  let braceDepth = 0;
+  let pendingNonImageAtRule = false;
+  let nonImageAtRuleDepth = -1;
 
   while (i < n) {
     const ch = css[i];
@@ -653,6 +738,48 @@ export function sanitizeCssUrlFunctionsLinear(
     }
     if (ch === '"' || ch === "'") {
       outerQuote = ch;
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "@") {
+      if (
+        (lower.startsWith("@font-face", i) &&
+          (i + 10 >= n || !isCssIdentChar(lower[i + 10]))) ||
+        (lower.startsWith("@color-profile", i) &&
+          (i + 14 >= n || !isCssIdentChar(lower[i + 14])))
+      ) {
+        pendingNonImageAtRule = true;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth++;
+      if (pendingNonImageAtRule) {
+        if (nonImageAtRuleDepth === -1) {
+          nonImageAtRuleDepth = braceDepth;
+        }
+        pendingNonImageAtRule = false;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceDepth > 0) {
+        braceDepth--;
+      }
+      if (nonImageAtRuleDepth !== -1 && braceDepth < nonImageAtRuleDepth) {
+        nonImageAtRuleDepth = -1;
+      }
+      result += ch;
+      i++;
+      continue;
+    }
+    if (ch === ";") {
+      pendingNonImageAtRule = false;
       result += ch;
       i++;
       continue;
@@ -690,6 +817,7 @@ export function sanitizeCssUrlFunctionsLinear(
 
           const rawInner = css.slice(j + 1, closeParenIdx);
           const parsedArg = parseCssUrlArgument(rawInner, false);
+          let replacement = "none";
           if (parsedArg !== null) {
             const transformed = transformUrl(
               parsedArg,
@@ -697,7 +825,7 @@ export function sanitizeCssUrlFunctionsLinear(
               defaultOrigin,
               {
                 isImage: true,
-                allowDataImages,
+                allowDataImages: allowDataImages && nonImageAtRuleDepth === -1,
                 allowBlob: false,
               },
             );
@@ -706,14 +834,15 @@ export function sanitizeCssUrlFunctionsLinear(
               !transformed.includes('"') &&
               !transformed.includes("\\")
             ) {
-              result += `url("${transformed}")`;
-            } else {
-              result += "none";
+              replacement = formatSafeCssUrlToken(transformed);
             }
-          } else {
-            // Multi-arg or complex CSS4 image() falls back safely to none
-            result += "none";
           }
+          // Multi-arg or complex CSS4 image() falls back safely to none
+          result = appendSeparatedCssToken(
+            result,
+            replacement,
+            css[closeParenIdx + 1],
+          );
           i = closeParenIdx + 1;
           continue;
         }
@@ -739,7 +868,11 @@ export function sanitizeCssUrlFunctionsLinear(
             // CSS4 src() requires a quoted string; consume balanced parens so src(var(--x)) leaves no stray ')'
             const closeIdx = findQuoteAwareCloseParen(css, j);
             if (closeIdx === -1) return null;
-            result += "none";
+            result = appendSeparatedCssToken(
+              result,
+              "none",
+              css[closeIdx + 1],
+            );
             i = closeIdx + 1;
             continue;
           }
@@ -759,17 +892,16 @@ export function sanitizeCssUrlFunctionsLinear(
         }
 
         if (hasNonCssWsControlChars(rawInnerUrl)) {
-          result += "none";
+          result = appendSeparatedCssToken(result, "none", css[k]);
           i = k;
           continue;
         }
         const innerUrl = rawInnerUrl.trim();
 
+        let replacement = "none";
         if (allowFragmentOnly && innerUrl.startsWith("#")) {
           if (SAFE_SVG_FRAGMENT_RE.test(innerUrl)) {
-            result += `url(${innerUrl})`;
-          } else {
-            result += "none";
+            replacement = `url(${innerUrl})`;
           }
         } else {
           const transformed = transformUrl(
@@ -778,7 +910,7 @@ export function sanitizeCssUrlFunctionsLinear(
             defaultOrigin,
             {
               isImage: true,
-              allowDataImages,
+              allowDataImages: allowDataImages && nonImageAtRuleDepth === -1,
               allowBlob: false,
             },
           );
@@ -787,12 +919,11 @@ export function sanitizeCssUrlFunctionsLinear(
             !transformed.includes('"') &&
             !transformed.includes("\\")
           ) {
-            result += `url("${transformed}")`;
-          } else {
-            result += "none";
+            replacement = formatSafeCssUrlToken(transformed);
           }
         }
 
+        result = appendSeparatedCssToken(result, replacement, css[k]);
         i = k;
         continue;
       }
@@ -806,7 +937,14 @@ export function sanitizeCssUrlFunctionsLinear(
 }
 
 export function hasResidualUnsafeCssOutsideStrings(css: string): boolean {
-  if (css.includes("\\")) return true;
+  if (
+    css.includes("\\") ||
+    css.includes("/*") ||
+    css.includes("*/") ||
+    /@import(?=$|[^a-z0-9_-])/i.test(css)
+  ) {
+    return true;
+  }
   const lower = asciiToLowerCase(css);
   const n = lower.length;
   let quote: string | null = null;
@@ -950,31 +1088,30 @@ export function sanitizeCssCrossFadeLinear(
               return null;
             }
             const rawCand = css.slice(k + 1, endQuote);
-            if (hasNonCssWsControlChars(rawCand)) {
-              innerOut += "none";
-              k = endQuote + 1;
-              continue;
+            let replacement = "none";
+            if (!hasNonCssWsControlChars(rawCand)) {
+              const candidateUrl = rawCand.trim();
+              const transformed = transformUrl(
+                candidateUrl,
+                allowedImagePrefixes,
+                defaultOrigin,
+                {
+                  isImage: true,
+                  allowDataImages,
+                  allowBlob: false,
+                },
+              );
+              if (
+                transformed !== null &&
+                !transformed.includes('"') &&
+                !transformed.includes("\\")
+              ) {
+                replacement = formatSafeCssUrlToken(transformed);
+              }
             }
-            const candidateUrl = rawCand.trim();
-            const transformed = transformUrl(
-              candidateUrl,
-              allowedImagePrefixes,
-              defaultOrigin,
-              {
-                isImage: true,
-                allowDataImages,
-                allowBlob: false,
-              },
-            );
-            if (
-              transformed !== null &&
-              !transformed.includes('"') &&
-              !transformed.includes("\\")
-            ) {
-              innerOut += `url("${transformed}")`;
-            } else {
-              innerOut += "none";
-            }
+            const nextChar =
+              endQuote + 1 < closeParenIdx ? css[endQuote + 1] : undefined;
+            innerOut = appendSeparatedCssToken(innerOut, replacement, nextChar);
             k = endQuote + 1;
             continue;
           }
@@ -983,7 +1120,12 @@ export function sanitizeCssCrossFadeLinear(
           k++;
         }
 
-        result += hasVarOrEnv ? "none" : `${fnName}(${innerOut})`;
+        const replacement = hasVarOrEnv ? "none" : `${fnName}(${innerOut})`;
+        result = appendSeparatedCssToken(
+          result,
+          replacement,
+          css[closeParenIdx + 1],
+        );
         i = closeParenIdx + 1;
         continue;
       }
@@ -1003,6 +1145,9 @@ export function sanitizeCssValue(
   allowDataImages: boolean,
   allowFragmentOnly = false,
 ): string {
+  if (typeof css !== "string") {
+    return "";
+  }
   // Decode CSS comments, line continuations, and hex/char escapes to a fixed point
   const decoded = decodeCssToFixedPoint(css);
   if (decoded === null) {
@@ -1071,6 +1216,9 @@ export function sanitizeMetaRefreshContent(
   allowedLinkPrefixes: string[],
   defaultOrigin: string,
 ): string | null {
+  if (typeof content !== "string") {
+    return null;
+  }
   if (CONTROL_CHAR_RE.test(content.replace(/[\t\r\n]/g, ""))) {
     return null;
   }
@@ -1118,10 +1266,13 @@ export function sanitizeMetaRefreshContent(
       allowBlob: false,
     },
   );
-  if (transformed === null) {
+  if (transformed === null || transformed.includes('"')) {
     return null;
   }
 
-  // Reconstruct cleanly from scratch
+  // Reconstruct cleanly from scratch; double-quote if URL contains separators, whitespace, or quotes
+  if (/[;,\s']/.test(transformed)) {
+    return `${delay}; url="${transformed}"`;
+  }
   return `${delay}; url=${transformed}`;
 }

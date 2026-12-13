@@ -140,6 +140,7 @@ export function harden(options?: HardenOptions) {
 interface TraversalFrame {
   container: ParentContainer;
   index: number;
+  hasRemovals: boolean;
   inForeignContent: boolean;
   inMathML: boolean;
   inSvg: boolean;
@@ -174,6 +175,7 @@ function pushChildContainers(
       stack.push({
         container: plainContent,
         index: 0,
+        hasRemovals: false,
         inForeignContent,
         inMathML,
         inSvg,
@@ -194,6 +196,7 @@ function pushChildContainers(
       stack.push({
         container,
         index: 0,
+        hasRemovals: false,
         inForeignContent,
         inMathML,
         inSvg,
@@ -377,6 +380,17 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
   while (stack.length > 0) {
     const frame = stack[stack.length - 1];
     if (frame.index >= frame.container.children.length) {
+      if (frame.hasRemovals) {
+        const children = frame.container.children;
+        let writeIdx = 0;
+        for (let r = 0; r < children.length; r++) {
+          const kept = children[r];
+          if (kept !== null) {
+            children[writeIdx++] = kept;
+          }
+        }
+        children.length = writeIdx;
+      }
       stack.pop();
       continue;
     }
@@ -385,7 +399,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
     const node = frame.container.children[idx] as HastNodes;
 
     if (!node || typeof node !== "object") {
-      frame.container.children.splice(idx, 1);
+      frame.container.children[idx] = null;
+      frame.hasRemovals = true;
+      frame.index++;
       continue;
     }
 
@@ -400,7 +416,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
       nodeType === "comment" ||
       (nodeType && MDX_EXPRESSION_TYPES.has(nodeType))
     ) {
-      frame.container.children.splice(idx, 1);
+      frame.container.children[idx] = null;
+      frame.hasRemovals = true;
+      frame.index++;
       continue;
     }
 
@@ -414,7 +432,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
 
     if (nodeType && MDX_JSX_ELEMENT_TYPES.has(nodeType)) {
       if (visitedContainers.has(node)) {
-        frame.container.children.splice(idx, 1);
+        frame.container.children[idx] = null;
+        frame.hasRemovals = true;
+        frame.index++;
         continue;
       }
       visitedContainers.add(node);
@@ -438,6 +458,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
         frame.svgBrokenOut,
       );
       if (action === "remove") {
+        frame.container.children[idx] = null;
+        frame.hasRemovals = true;
+        frame.index++;
         continue;
       }
       frame.index++;
@@ -445,7 +468,7 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
         const current = frame.container.children[idx];
         const childForeign =
           frame.inForeignContent || isForeignContentTag(current);
-        const childMathML = nextMathMLState(current, frame.inMathML);
+        const childMathML = nextMathMLState(current, frame.inMathML, frame.inSvg);
         const childSvg = nextSvgState(current, frame.inSvg, childMathML);
         const childSvgBrokenOut = nextSvgBreakoutState(
           current,
@@ -468,7 +491,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
 
     if (nodeType === "element") {
       if (visitedContainers.has(node)) {
-        frame.container.children.splice(idx, 1);
+        frame.container.children[idx] = null;
+        frame.hasRemovals = true;
+        frame.index++;
         continue;
       }
       visitedContainers.add(node);
@@ -499,7 +524,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
         frame.svgBrokenOut,
       );
       if (action === "remove") {
-        // Element was spliced out at idx; keep frame.index so shifted sibling is visited next
+        frame.container.children[idx] = null;
+        frame.hasRemovals = true;
+        frame.index++;
         continue;
       }
       frame.index++;
@@ -507,7 +534,7 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
         const current = frame.container.children[idx];
         const childForeign =
           frame.inForeignContent || isForeignContentTag(current);
-        const childMathML = nextMathMLState(current, frame.inMathML);
+        const childMathML = nextMathMLState(current, frame.inMathML, frame.inSvg);
         const childSvg = nextSvgState(current, frame.inSvg, childMathML);
         const childSvgBrokenOut = nextSvgBreakoutState(
           current,
@@ -531,7 +558,9 @@ function hardenTree(tree: HastNodes, config: HardenConfig): HastNodes {
 
     // Unknown node type: unconditionally materialize into a fresh plain object
     if (visitedContainers.has(node)) {
-      frame.container.children.splice(idx, 1);
+      frame.container.children[idx] = null;
+      frame.hasRemovals = true;
+      frame.index++;
       continue;
     }
     const plainChildren = snapshotChildrenArray(safeGet(node, "children"));
