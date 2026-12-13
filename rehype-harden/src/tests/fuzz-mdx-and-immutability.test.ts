@@ -2062,4 +2062,212 @@ describe("Structured fuzzing: standalone namespaced MDX JSX, member components, 
     expect(json).not.toContain("svg:a.b");
     expect(json).toContain("hello");
   });
+
+  it("strips for, htmlFor, and download attributes (string, shorthand, and expression) on MDX JSX elements", () => {
+    const mdxTree = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "label",
+          attributes: [{ type: "mdxJsxAttribute", name: "for", value: "host-submit-btn" }],
+          children: [{ type: "text", value: "Click" }],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "label",
+          attributes: [{ type: "mdxJsxAttribute", name: "htmlFor", value: "host-checkbox" }],
+          children: [{ type: "text", value: "Check" }],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "label",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "htmlFor",
+              value: { type: "mdxJsxAttributeValueExpression", value: "'host-expr'" },
+            },
+          ],
+          children: [{ type: "text", value: "Expr" }],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "a",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "href", value: `${TRUSTED_ORIGIN}/docs/ok` },
+            { type: "mdxJsxAttribute", name: "download", value: "evil.html" },
+          ],
+          children: [{ type: "text", value: "DL" }],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "a",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "href", value: `${TRUSTED_ORIGIN}/docs/ok2` },
+            { type: "mdxJsxAttribute", name: "download", value: null },
+          ],
+          children: [{ type: "text", value: "DL-bool" }],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "a",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "href", value: `${TRUSTED_ORIGIN}/docs/ok3` },
+            {
+              type: "mdxJsxAttribute",
+              name: "download",
+              value: { type: "mdxJsxAttributeValueExpression", value: "'evil2.html'" },
+            },
+          ],
+          children: [{ type: "text", value: "DL-expr" }],
+        },
+      ],
+    } as unknown as HastRoot;
+
+    harden(strictOpts)(mdxTree);
+    const json = JSON.stringify(mdxTree);
+    expect(json).toContain(`${TRUSTED_ORIGIN}/docs/ok`);
+    expect(json).not.toContain("host-submit-btn");
+    expect(json).not.toContain("host-checkbox");
+    expect(json).not.toContain("host-expr");
+    expect(json).not.toContain('"for"');
+    expect(json).not.toContain("htmlFor");
+    expect(json).not.toContain("download");
+    expect(json).not.toContain("evil.html");
+    expect(json).not.toContain("evil2.html");
+  });
+
+  it("strips <iframe> permission/policy attributes and enforces sandbox=\"\" on MDX JSX elements", () => {
+    const mdxTree = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "iframe",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "src", value: `${TRUSTED_ORIGIN}/images/embed` },
+            { type: "mdxJsxAttribute", name: "allow", value: `camera *; geolocation ${UNTRUSTED_ORIGIN}` },
+            { type: "mdxJsxAttribute", name: "csp", value: "default-src 'none'" },
+            { type: "mdxJsxAttribute", name: "allowFullScreen", value: null },
+            { type: "mdxJsxAttribute", name: "browsingTopics", value: "" },
+            { type: "mdxJsxAttribute", name: "adAuctionHeaders", value: "" },
+            {
+              type: "mdxJsxAttribute",
+              name: "sandbox",
+              value: "allow-scripts allow-same-origin allow-top-navigation",
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "iframe",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "src", value: `${TRUSTED_ORIGIN}/images/embed2` },
+            {
+              type: "mdxJsxAttribute",
+              name: "sandbox",
+              value: { type: "mdxJsxAttributeValueExpression", value: "'allow-scripts'" },
+            },
+            {
+              type: "mdxJsxAttribute",
+              name: "allow",
+              value: { type: "mdxJsxAttributeValueExpression", value: "'camera *'" },
+            },
+          ],
+          children: [],
+        },
+      ],
+    } as unknown as HastRoot;
+
+    harden(strictOpts)(mdxTree);
+    const children = mdxTree.children as Array<{
+      attributes: Array<{ name: string; value: unknown }>;
+    }>;
+    expect(children[0].attributes).toEqual([
+      { type: "mdxJsxAttribute", name: "src", value: `${TRUSTED_ORIGIN}/images/embed` },
+      { type: "mdxJsxAttribute", name: "sandbox", value: "" },
+    ]);
+    expect(children[1].attributes).toEqual([
+      { type: "mdxJsxAttribute", name: "src", value: `${TRUSTED_ORIGIN}/images/embed2` },
+      { type: "mdxJsxAttribute", name: "sandbox", value: "" },
+    ]);
+
+    // Expression id={expr} on <object> and <embed> is also stripped
+    const clobberMdx = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "object",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "id",
+              value: { type: "mdxJsxAttributeValueExpression", value: '"body"' },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "embed",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "ID",
+              value: { type: "mdxJsxAttributeValueExpression", value: '"body"' },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "map",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "name", value: "host-map" },
+            {
+              type: "mdxJsxAttribute",
+              name: "id",
+              value: { type: "mdxJsxAttributeValueExpression", value: '"host-map"' },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "input",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "type", value: "radio" },
+            { type: "mdxJsxAttribute", name: "name", value: "host-radio" },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "div",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "anchor", value: "host-anchor" },
+            { type: "mdxJsxAttribute", name: "contentEditable", value: "true" },
+            {
+              type: "mdxJsxAttribute",
+              name: "contentEditable",
+              value: { type: "mdxJsxAttributeValueExpression", value: "true" },
+            },
+          ],
+          children: [],
+        },
+      ],
+    } as unknown as HastRoot;
+    harden(strictOpts)(clobberMdx);
+    const clobberChildren = clobberMdx.children as Array<{ attributes: unknown[] }>;
+    expect(clobberChildren[0].attributes).toHaveLength(0);
+    expect(clobberChildren[1].attributes).toHaveLength(0);
+    expect(clobberChildren[2].attributes).toHaveLength(0);
+    expect(clobberChildren[3].attributes).toEqual([
+      { type: "mdxJsxAttribute", name: "type", value: "radio" },
+    ]);
+    expect(clobberChildren[4].attributes).toHaveLength(0);
+  });
 });

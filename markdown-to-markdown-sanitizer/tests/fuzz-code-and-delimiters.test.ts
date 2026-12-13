@@ -2,11 +2,18 @@ import { describe, expect, test } from "vitest";
 import { marked } from "marked";
 import { Converter as ShowdownConverter } from "showdown";
 import { MarkdownSanitizer } from "../src/index";
+import {
+  enforceInlineCodeBoundaries,
+  escapePipesForTableCell,
+  formatInlineCode,
+  pickInlineCodeMarkers,
+} from "../src/markdown-formatting";
 import { UrlNormalizer } from "../src/url-normalizer";
 import {
   assertAllRenderersSafe,
   assertSafeRenderedHtml,
   createSanitizers,
+  sharedDocument,
 } from "./structured-fuzz-helpers";
 
 describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
@@ -233,7 +240,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
     test("preserves single-line <del><code>foo</code></del> formatting while blocking multi-line and literal tilde breakouts", () => {
       for (const [mode, sanitizer] of sanitizers) {
         const cleanDelCode = sanitizer.sanitize("<del><code>foo</code></del>");
-        expect(cleanDelCode).toBe("~`foo`~\n");
+        expect(cleanDelCode).toBe("~~`foo`~~\n");
         const markedHtml = (
           marked.parse(cleanDelCode, { async: false, gfm: true, breaks: false }) as string
         ).trim();
@@ -538,8 +545,8 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
         ["em+i", "<p><em>a</em><i>b</i></p>", "*ab*\n"],
         ["strong+strong", "<p><strong>a</strong><strong>b</strong></p>", "**ab**\n"],
         ["strong+b", "<p><strong>a</strong><b>b</b></p>", "**ab**\n"],
-        ["del+del", "<p><del>a</del><del>b</del></p>", "~ab~\n"],
-        ["del+s+strike", "<p><del>a</del><s>b</s><strike>c</strike></p>", "~abc~\n"],
+        ["del+del", "<p><del>a</del><del>b</del></p>", "~~ab~~\n"],
+        ["del+s+strike", "<p><del>a</del><s>b</s><strike>c</strike></p>", "~~abc~~\n"],
         [
           "em-code+em-code",
           "<p><em><code>a</code></em><em><code>b</code></em></p>",
@@ -846,7 +853,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
         const rawRepro = "<del>`a`b</del>x`~<script>1</script>`";
         const reproOut = sanitizer.sanitize(rawRepro);
         assertAllRenderersSafe(reproOut, `gen21-raw-repro | ${mode}`, mode);
-        expect(sanitizer.sanitize("<del><code>foo</code></del>")).toBe("~`foo`~\n");
+        expect(sanitizer.sanitize("<del><code>foo</code></del>")).toBe("~~`foo`~~\n");
       }
     }, 30000);
   });
@@ -1309,6 +1316,414 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
         }
       }
       expect(Date.now() - startTime).toBeLessThan(2000);
+    });
+  });
+
+  describe("Showdown Pre-Pass Code and Pre Tag Isolation", () => {
+    const cases: Array<[string, string]> = [
+      [
+        "inline-code-script-breakout",
+        "`` `<code>` ``</code>`<script>void(0)</script>`` ``",
+      ],
+      [
+        "inline-code-three-bt-script-breakout",
+        "``` `<code>` ``</code>`<script>void(0)</script>`` ```",
+      ],
+      [
+        "inline-code-onclick-attr",
+        '`<code onclick="void(0)">x</code>`',
+      ],
+      [
+        "blockquote-pre-code-onclick",
+        '<blockquote><pre>&lt;code onclick="void(0)"&gt;x&lt;/code&gt;</pre></blockquote>',
+      ],
+      [
+        "blockquote-pre-split-code-script",
+        "<blockquote><pre>&lt;code&gt;\n```</pre><pre>&lt;/code&gt;\n&lt;script&gt;void(0)&lt;/script&gt;</pre></blockquote>",
+      ],
+      [
+        "list-pre-code-onclick",
+        '<ul><li><pre>&lt;code onclick="void(0)"&gt;x&lt;/code&gt;</pre></li></ul>',
+      ],
+      [
+        "table-pre-code-onclick",
+        '<table><thead><tr><th>H</th></tr></thead><tbody><tr><td><pre>&lt;code onclick="void(0)"&gt;x&lt;/code&gt;</pre></td></tr></tbody></table>',
+      ],
+      [
+        "top-level-fenced-pre-code-desync-html",
+        '<pre>&lt;pre onclick="void(0)"&gt;&lt;code&gt;```</pre><pre>&lt;/code&gt;&lt;/pre&gt;</pre><pre>&lt;script&gt;void(0)&lt;/script&gt;</pre>',
+      ],
+      [
+        "top-level-fenced-pre-code-desync-md",
+        '````\n<pre onclick="void(0)"><code>```\n````\n\n```\n</code></pre>\n```\n\n```\n<script>void(0)</script>\n```',
+      ],
+    ];
+
+    test("prevents Showdown hashCodeTags and hashPreCodeTags breakouts across all renderers and two passes", () => {
+      for (const [mode, sanitizer] of sanitizers) {
+        for (const [name, input] of cases) {
+          const pass1 = sanitizer.sanitize(input);
+          assertAllRenderersSafe(pass1, `showdown-prepass-p1 | ${mode} | ${name}`, mode);
+
+          const pass2 = sanitizer.sanitize(pass1);
+          assertAllRenderersSafe(pass2, `showdown-prepass-p2 | ${mode} | ${name}`, mode);
+        }
+      }
+    });
+
+    test("prevents Showdown github flavor and backslashEscapesHTMLTags cross-paragraph code-fence breakouts", () => {
+      const githubShowdown = new ShowdownConverter();
+      githubShowdown.setFlavor("github");
+      const backslashShowdown = new ShowdownConverter({
+        backslashEscapesHTMLTags: true,
+        ghCodeBlocks: true,
+        tables: true,
+        strikethrough: true,
+      });
+      const showdownConfigs: Array<[string, ShowdownConverter]> = [
+        ["github-flavor", githubShowdown],
+        ["backslash-escapes-html-tags", backslashShowdown],
+      ];
+
+      const crossParagraphCases: Array<[string, string]> = [
+        [
+          "inline-code-bq-script",
+          "`\\<x`\n\n<blockquote><pre>&lt;script&gt;void(0)&lt;/script&gt;</pre></blockquote>",
+        ],
+        [
+          "bq-pre-bq-script",
+          "<blockquote><pre>\\&lt;x</pre></blockquote>\n\n<blockquote><pre>&lt;script&gt;void(0)&lt;/script&gt;</pre></blockquote>",
+        ],
+        [
+          "li-pre-bq-img",
+          '<li><pre>\\&lt;x</pre></li>\n\n<blockquote><pre>&lt;img src="https://disallowed.example/probe" onerror="void(0)"&gt;</pre></blockquote>',
+        ],
+      ];
+
+      const defaultSanitizer = sanitizers[0][1];
+      for (const [name, input] of crossParagraphCases) {
+        const pass1 = defaultSanitizer.sanitize(input);
+        const pass2 = defaultSanitizer.sanitize(pass1);
+        assertAllRenderersSafe(pass1, `showdown-bs-p1 | ${name}`, "default");
+        assertAllRenderersSafe(pass2, `showdown-bs-p2 | ${name}`, "default");
+
+        for (const [passLabel, md] of [
+          ["p1", pass1],
+          ["p2", pass2],
+        ] as const) {
+          for (const [cfgName, converter] of showdownConfigs) {
+            const html = converter.makeHtml(md);
+            assertSafeRenderedHtml(
+              html,
+              `showdown-bs | ${cfgName} | ${name} | ${passLabel} | sanitized=${JSON.stringify(md)}`,
+              "showdown",
+            );
+            const container = sharedDocument.createElement("div");
+            container.innerHTML = html;
+            expect(container.querySelectorAll("script, img, iframe").length).toBe(0);
+            for (const el of Array.from(container.querySelectorAll("*"))) {
+              for (const attr of Array.from(el.attributes)) {
+                expect(attr.name.toLowerCase().startsWith("on")).toBe(false);
+              }
+            }
+          }
+        }
+      }
+    });
+  });
+
+  describe("Linear-Time Formatting Helpers", () => {
+    test("escapePipesForTableCell runs in linear time on 9.5KB backslash runs", () => {
+      expect(escapePipesForTableCell("a|b")).toBe("a\\|b");
+      expect(escapePipesForTableCell("a\\|b")).toBe("a\\|b");
+      expect(escapePipesForTableCell("a\\\\|b")).toBe("a\\\\\\|b");
+      expect(escapePipesForTableCell("||")).toBe("\\|\\|");
+      expect(escapePipesForTableCell("\\||")).toBe("\\|\\|");
+
+      const slashesOnly = "\\".repeat(9500);
+      const evenSlashesPipe = "\\".repeat(9500) + "|";
+      const oddSlashesPipe = "\\".repeat(9501) + "|";
+
+      const start = performance.now();
+      expect(escapePipesForTableCell(slashesOnly)).toBe(slashesOnly);
+      expect(escapePipesForTableCell(evenSlashesPipe)).toBe(
+        "\\".repeat(9500) + "\\|",
+      );
+      expect(escapePipesForTableCell(oddSlashesPipe)).toBe(oddSlashesPipe);
+      expect(performance.now() - start).toBeLessThan(100);
+    });
+
+    test("formatInlineCode runs in linear time on 9.5KB leading-space inputs", () => {
+      const leadingSpace = " " + "a".repeat(9500);
+      const paddedSpaces = " " + "a".repeat(9498) + " ";
+      const onlySpaces = " ".repeat(9500);
+
+      const start = performance.now();
+      expect(formatInlineCode(leadingSpace, false)).toBe("`" + leadingSpace + "`");
+      expect(formatInlineCode(paddedSpaces, false)).toBe("` " + paddedSpaces + " `");
+      expect(formatInlineCode(onlySpaces, false)).toBe("`" + onlySpaces + "`");
+      expect(performance.now() - start).toBeLessThan(100);
+    });
+
+    test("enforceInlineCodeBoundaries runs in linear time on 9.5KB tilde runs", () => {
+      const tildes = "~".repeat(9500);
+      const openMark = "\uE000";
+      const closeMark = "\uE001";
+
+      const start = performance.now();
+      expect(enforceInlineCodeBoundaries(tildes, openMark, closeMark)).toBe(tildes);
+      expect(
+        enforceInlineCodeBoundaries(
+          `${tildes}${openMark}\`x\`${closeMark}`,
+          openMark,
+          closeMark,
+        ),
+      ).toBe(`~ ${"~".repeat(9499)}\`x\``);
+      expect(
+        enforceInlineCodeBoundaries(
+          `\\${tildes}${openMark}\`x\`${closeMark}`,
+          openMark,
+          closeMark,
+        ),
+      ).toBe(`\\${tildes}\`x\``);
+      expect(
+        enforceInlineCodeBoundaries(
+          `\\\\${tildes}${openMark}\`x\`${closeMark}`,
+          openMark,
+          closeMark,
+        ),
+      ).toBe(`\\\\~ ${"~".repeat(9499)}\`x\``);
+      expect(performance.now() - start).toBeLessThan(100);
+    });
+
+    test("pickInlineCodeMarkers runs in linear time with 1,800 sequential collided markers", () => {
+      const parts = ["\uE000"];
+      for (let i = 1; i <= 1800; i++) {
+        parts.push(`\uE000${i}\uE002`);
+      }
+      const collidedSource = parts.join("");
+      const hugeDigitSource = `\uE000${"9".repeat(9500)}\uE002`;
+
+      const start = performance.now();
+      const [openMark, closeMark] = pickInlineCodeMarkers(collidedSource);
+      expect(openMark).toBe("\uE0001801\uE002");
+      expect(closeMark).toBe("\uE0011801\uE002");
+      expect(collidedSource.includes(openMark)).toBe(false);
+      expect(collidedSource.includes(closeMark)).toBe(false);
+
+      const [hugeOpen, hugeClose] = pickInlineCodeMarkers(hugeDigitSource);
+      expect(hugeOpen).toBe("\uE0001\uE002");
+      expect(hugeClose).toBe("\uE0011\uE002");
+      expect(performance.now() - start).toBeLessThan(100);
+    });
+  });
+
+  describe("Frontmatter Delimiter Escaping", () => {
+    test("escapes leading +++ TOML frontmatter delimiters in default mode while preserving normal plus prose", () => {
+      const defaultSanitizer = sanitizers[0][1];
+      const frontmatterCases: Array<[string, string]> = [
+        [
+          "toml-script",
+          "+++\n\n```\n+++\n<script>void(0)</script>\n```",
+        ],
+        [
+          "toml-img",
+          "+++\n\n```\n+++\n![alt](https://disallowed.example/probe)\n```",
+        ],
+        [
+          "split-span-toml",
+          "<span>+</span><span>++</span>\n\n<pre>+++\n![alt](https://disallowed.example/probe)</pre>",
+        ],
+        [
+          "toml-with-syntax-char",
+          "<p>+++<br>a.b</p><pre>+++\n&lt;script&gt;void(0)&lt;/script&gt;</pre>",
+        ],
+        [
+          "split-span-yaml",
+          "<span>-</span><span>--</span>\n\n<pre>---\n&lt;script&gt;void(0)&lt;/script&gt;</pre>",
+        ],
+      ];
+
+      for (const [name, input] of frontmatterCases) {
+        const pass1 = defaultSanitizer.sanitize(input);
+        expect(pass1.startsWith("+++"), `no-raw-toml | ${name}`).toBe(false);
+        expect(pass1.startsWith("---"), `no-raw-yaml | ${name}`).toBe(false);
+        expect(pass1.startsWith("\\+++") || pass1.startsWith("\\---"), `escaped-fm | ${name}`).toBe(true);
+        assertAllRenderersSafe(pass1, `fm-p1 | ${name}`, "default");
+
+        const pass2 = defaultSanitizer.sanitize(pass1);
+        expect(pass2.startsWith("+++"), `no-raw-toml-p2 | ${name}`).toBe(false);
+        expect(pass2.startsWith("---"), `no-raw-yaml-p2 | ${name}`).toBe(false);
+        assertAllRenderersSafe(pass2, `fm-p2 | ${name}`, "default");
+      }
+
+      // 2-pass idempotency on pure +++ frontmatter inputs
+      const pureToml = "+++\n\n```\n+++\n<script>void(0)</script>\n```";
+      const tomlPass1 = defaultSanitizer.sanitize(pureToml);
+      expect(defaultSanitizer.sanitize(tomlPass1)).toBe(tomlPass1);
+
+      // BOM-prefixed YAML/TOML and Showdown guillemet metadata fences
+      const showdownMetadata = new ShowdownConverter({
+        metadata: true,
+        ghCodeBlocks: true,
+      });
+      const bomAndGuillemetCases: Array<[string, string]> = [
+        [
+          "bom-yaml-script",
+          "&#xFEFF;---\n\n```\n---\n<script>void(0)</script>\n```",
+        ],
+        [
+          "bom-yaml-img",
+          "&#xFEFF;---\n\n```\n---\n![alt](https://disallowed.example/probe)\n```",
+        ],
+        [
+          "bom-toml-script",
+          "&#xFEFF;+++\n\n```\n+++\n<script>void(0)</script>\n```",
+        ],
+        [
+          "guillemet-script",
+          "«««\n\n```\n»»»\n<script>void(0)</script>\n```",
+        ],
+        [
+          "bom-guillemet-script",
+          "&#xFEFF;«««\n\n```\n»»»\n<script>void(0)</script>\n```",
+        ],
+      ];
+
+      for (const [name, input] of bomAndGuillemetCases) {
+        const pass1 = defaultSanitizer.sanitize(input);
+        const pass2 = defaultSanitizer.sanitize(pass1);
+        const pass3 = defaultSanitizer.sanitize(pass2);
+        expect(pass3, `bom-fm-stable | ${name}`).toBe(pass2);
+        if (!name.startsWith("bom-")) {
+          expect(pass2, `bom-fm-idempotent | ${name}`).toBe(pass1);
+        }
+
+        for (const [passLabel, md] of [
+          ["p1", pass1],
+          ["p2", pass2],
+        ] as const) {
+          assertAllRenderersSafe(md, `bom-fm | ${name} | ${passLabel}`, "default");
+          const sdHtml = showdownMetadata.makeHtml(md);
+          const meta = showdownMetadata.getMetadata();
+          expect(
+            typeof meta === "object" && meta !== null ? Object.keys(meta).length : 0,
+            `showdown-metadata-empty | ${name} | ${passLabel}`,
+          ).toBe(0);
+          assertSafeRenderedHtml(
+            sdHtml,
+            `showdown-metadata | ${name} | ${passLabel} | sanitized=${JSON.stringify(md)}`,
+            "showdown",
+          );
+          const container = sharedDocument.createElement("div");
+          container.innerHTML = sdHtml;
+          expect(container.querySelectorAll("script, img, iframe").length).toBe(0);
+        }
+      }
+
+      // Normal prose with + stays untouched
+      expect(defaultSanitizer.sanitize("1 + 2")).toBe("1 + 2\n");
+    });
+  });
+
+  describe("Strict HTTP Hostname Allowlist", () => {
+    test("blocks metacharacter hostnames under wildcard and scheme allowlists across Showdown flavors while allowing valid DNS, IDN, IPv4, and IPv6", () => {
+      const wildcardSanitizers = [
+        new MarkdownSanitizer({
+          defaultOrigin: "https://example.com",
+          allowedLinkPrefixes: ["*"],
+          allowedImagePrefixes: ["*"],
+          sanitizeForCommonmark: false,
+        }),
+        new MarkdownSanitizer({
+          defaultOrigin: "https://example.com",
+          allowedLinkPrefixes: ["https://"],
+          allowedImagePrefixes: ["https://"],
+          sanitizeForCommonmark: false,
+        }),
+        new MarkdownSanitizer({
+          defaultOrigin: "https://example.com",
+          allowedLinkPrefixes: ["*"],
+          allowedImagePrefixes: ["*"],
+          sanitizeForCommonmark: true,
+        }),
+      ];
+
+      const defaultShowdown = new ShowdownConverter();
+      const githubShowdown = new ShowdownConverter();
+      githubShowdown.setFlavor("github");
+      const showdownConverters = [defaultShowdown, githubShowdown];
+
+      const maliciousCases: Array<[string, string, "link" | "img"]> = [
+        ["img-quote-onerror", '![x](https://a"onerror="void(0))', "img"],
+        [
+          "link-quote-onfocus",
+          '[x](https://a"onfocus="void(0)"autofocus=")',
+          "link",
+        ],
+        ["link-metachars", "[x](https://a'b=c~d(e)/ok)", "link"],
+        ["link-double-dot-host", "[x](https://allowed..example/ok)", "link"],
+      ];
+
+      for (const sanitizer of wildcardSanitizers) {
+        for (const [name, input, kind] of maliciousCases) {
+          const out = sanitizer.sanitize(input);
+          if (kind === "img") {
+            expect(out, `blocked ${name}`).toBe("![](/forbidden)\n");
+          } else {
+            expect(out, `blocked ${name}`).toBe("[x](#)\n");
+          }
+          for (const conv of showdownConverters) {
+            const html = conv.makeHtml(out);
+            const container = sharedDocument.createElement("div");
+            container.innerHTML = html;
+            for (const el of Array.from(container.querySelectorAll("*"))) {
+              for (const attr of Array.from(el.attributes)) {
+                const attrName = attr.name.toLowerCase();
+                expect(
+                  attrName === "autofocus" || attrName.startsWith("on"),
+                  `disallowed attr ${attrName} in ${name}: ${html}`,
+                ).toBe(false);
+              }
+            }
+          }
+        }
+      }
+
+      // Direct UrlNormalizer parity for blocked hostnames and valid DNS / IDN / IPv4 / IPv6
+      const wildcardNormalizer = new UrlNormalizer({
+        defaultOrigin: "https://example.com",
+        allowedLinkPrefixes: ["*"],
+        allowedImagePrefixes: ["*"],
+      });
+      expect(
+        wildcardNormalizer.sanitizeUrl('https://a"onerror="void(0)', "src"),
+      ).toBe("/forbidden");
+      expect(
+        wildcardNormalizer.sanitizeUrl(
+          'https://a"onfocus="void(0)"autofocus="',
+          "href",
+        ),
+      ).toBe("#");
+      expect(
+        wildcardNormalizer.sanitizeUrl("https://a'b=c~d(e)/ok", "href"),
+      ).toBe("#");
+      expect(
+        wildcardNormalizer.sanitizeUrl("https://allowed..example/ok", "href"),
+      ).toBe("#");
+
+      expect(
+        wildcardNormalizer.sanitizeUrl("https://sub.example.com/ok", "href"),
+      ).toBe("https://sub.example.com/ok");
+      expect(
+        wildcardNormalizer.sanitizeUrl("https://münchen.example/ok", "href"),
+      ).toBe("https://xn--mnchen-3ya.example/ok");
+      expect(
+        wildcardNormalizer.sanitizeUrl("http://127.0.0.1/ok", "href"),
+      ).toBe("http://127.0.0.1/ok");
+      expect(
+        wildcardNormalizer.sanitizeUrl("https://[::1]:8443/ok", "href"),
+      ).toBe("https://[::1]:8443/ok");
     });
   });
 });

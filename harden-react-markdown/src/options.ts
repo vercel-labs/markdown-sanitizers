@@ -1,5 +1,36 @@
 export const CANONICAL_ARRAY_INDEX_RE = /^(?:0|[1-9]\d*)$/;
 
+export function toWellFormedStringFallback(str: string): string {
+  const len = str.length;
+  let out = "";
+  let lastSlice = 0;
+  for (let i = 0; i < len; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < len) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      out += str.slice(lastSlice, i) + "\ufffd";
+      lastSlice = i + 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += str.slice(lastSlice, i) + "\ufffd";
+      lastSlice = i + 1;
+    }
+  }
+  return lastSlice === 0 ? str : out + str.slice(lastSlice);
+}
+
+export function toWellFormedString(str: string): string {
+  if (typeof (str as unknown as { toWellFormed?: () => string }).toWellFormed === "function") {
+    return (str as unknown as { toWellFormed: () => string }).toWellFormed();
+  }
+  return toWellFormedStringFallback(str);
+}
+
 export function safeGetProp(obj: any, prop: string): unknown {
   try {
     return obj[prop];

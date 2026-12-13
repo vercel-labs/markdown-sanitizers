@@ -184,9 +184,30 @@ export function wrapInlineDelimiterSafely(
 
 export function escapePipesForTableCell(text: string): string {
   // Ensure pipes inside table cells are escaped
-  return text.replace(/(\\*)\|/g, (_match, slashes: string) =>
-    slashes.length % 2 === 0 ? `${slashes}\\|` : `${slashes}|`,
-  );
+  if (!text.includes("|")) {
+    return text;
+  }
+  let out = "";
+  let segmentStart = 0;
+  let backslashes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") {
+      backslashes++;
+    } else if (ch === "|") {
+      if (backslashes % 2 === 0) {
+        out += text.slice(segmentStart, i) + "\\|";
+        segmentStart = i + 1;
+      }
+      backslashes = 0;
+    } else {
+      backslashes = 0;
+    }
+  }
+  if (segmentStart === 0) {
+    return text;
+  }
+  return out + text.slice(segmentStart);
 }
 
 // eslint-disable-next-line no-control-regex
@@ -305,22 +326,76 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const INLINE_CODE_MARKER_ID_RE = /[\uE000\uE001]([1-9]\d*)\uE002/g;
+
 export function pickInlineCodeMarkers(source: string): [string, string] {
-  let openMark = "\uE000";
-  let closeMark = "\uE001";
-  let counter = 0;
-  while (source.includes(openMark) || source.includes(closeMark)) {
-    counter++;
-    openMark = `\uE000${counter}\uE002`;
-    closeMark = `\uE001${counter}\uE002`;
+  if (!source.includes("\uE000") && !source.includes("\uE001")) {
+    return ["\uE000", "\uE001"];
   }
-  return [openMark, closeMark];
+  // At most floor(source.length / 3) markers fit in source, so at least one ID
+  // in [1, limit] is guaranteed to be unused.
+  const limit = Math.floor(source.length / 3) + 1;
+  const seen = new Set<number>();
+  INLINE_CODE_MARKER_ID_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = INLINE_CODE_MARKER_ID_RE.exec(source)) !== null) {
+    const id = Number(match[1]);
+    if (id <= limit) {
+      seen.add(id);
+    }
+  }
+  let counter = 1;
+  while (seen.has(counter)) {
+    counter++;
+  }
+  return [`\uE000${counter}\uE002`, `\uE001${counter}\uE002`];
+}
+
+function separateTildeRunsBeforeInlineCode(
+  text: string,
+  openMark: string,
+  delDelimiterLen = 1,
+): string {
+  if (!openMark || !text.includes("~")) {
+    return text;
+  }
+  let out = "";
+  let segmentStart = 0;
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const pos = text.indexOf(openMark, searchFrom);
+    if (pos === -1) {
+      break;
+    }
+    let tildeStart = pos;
+    while (tildeStart > 0 && text[tildeStart - 1] === "~") {
+      tildeStart--;
+    }
+    const tildeRunLen = pos - tildeStart;
+    if (tildeRunLen > delDelimiterLen) {
+      let backslashes = 0;
+      for (let i = tildeStart - 1; i >= 0 && text[i] === "\\"; i--) {
+        backslashes++;
+      }
+      if (backslashes % 2 === 0) {
+        const splitPos = tildeStart + delDelimiterLen;
+        out += text.slice(segmentStart, splitPos) + " ";
+        segmentStart = splitPos;
+      }
+    }
+    searchFrom = pos + openMark.length;
+  }
+  if (segmentStart === 0) {
+    return text;
+  }
+  return out + text.slice(segmentStart);
 }
 
 export function enforceInlineCodeBoundaries(
   markdown: string,
   openMark: string,
   closeMark: string,
+  delDelimiterLen = 1,
 ): string {
   const openRe = escapeRegex(openMark);
   const closeRe = escapeRegex(closeMark);
@@ -335,19 +410,7 @@ export function enforceInlineCodeBoundaries(
   out = out.replace(new RegExp("\\\\" + openRe, "g"), "\\ ");
   // Separate adjacent unescaped strikethrough markers before an inline code span (e.g. ~a~~`b`~ -> ~a~ ~`b`~),
   // without splitting a backslash-escaped \~ from a following closing ~.
-  out = out.replace(
-    new RegExp(`~(~+${openRe})`, "g"),
-    (match, rest: string, offset: number, source: string) => {
-      let backslashes = 0;
-      for (let i = offset - 1; i >= 0 && source[i] === "\\"; i--) {
-        backslashes++;
-      }
-      if (backslashes % 2 === 1) {
-        return match;
-      }
-      return `~ ${rest}`;
-    },
-  );
+  out = separateTildeRunsBeforeInlineCode(out, openMark, delDelimiterLen);
   // Remove remaining boundary markers
   out = out.replace(new RegExp(`${openRe}|${closeRe}`, "g"), "");
   return out;
@@ -364,7 +427,13 @@ export function formatInlineCode(
   if (inTableCell) {
     code = escapePipesForTableCell(code);
   }
-  const extraSpace = /^`|^ .*?[^ ].* $|`$|\\$/.test(code) ? " " : "";
+  const extraSpace =
+    code.startsWith("`") ||
+    code.endsWith("`") ||
+    code.endsWith("\\") ||
+    (code.startsWith(" ") && code.endsWith(" ") && /[^ ]/.test(code))
+      ? " "
+      : "";
   // Choose a delimiter longer than any backtick run in the content
   let maxBackticks = 0;
   const backtickRegex = /`+/g;
@@ -478,4 +547,35 @@ export function commonmarkEscape(str: string): string {
   }
 
   return result;
+}
+
+export function toWellFormedString(str: string): string {
+  const maybeWellFormed = (str as string & { toWellFormed?: () => string })
+    .toWellFormed;
+  if (typeof maybeWellFormed === "function") {
+    return maybeWellFormed.call(str);
+  }
+  let out = "";
+  let segmentStart = 0;
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          i++;
+          continue;
+        }
+      }
+      out += str.slice(segmentStart, i) + "\uFFFD";
+      segmentStart = i + 1;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += str.slice(segmentStart, i) + "\uFFFD";
+      segmentStart = i + 1;
+    }
+  }
+  if (segmentStart === 0) {
+    return str;
+  }
+  return out + str.slice(segmentStart);
 }

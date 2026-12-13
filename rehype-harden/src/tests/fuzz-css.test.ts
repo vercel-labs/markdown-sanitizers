@@ -5,6 +5,7 @@ import remarkRehype from "remark-rehype";
 import rehypeStringify from "rehype-stringify";
 import type { Element, ElementContent, Root as HastRoot } from "hast";
 import { harden, BlockPolicy, type BlockPolicyType } from "../index.js";
+import { sanitizeCssValue, sanitizeMetaRefreshContent } from "../css.js";
 import {
   SEED,
   createRng,
@@ -415,6 +416,8 @@ describe("Structured fuzzing: HTML5 RAWTEXT <style> breakout protection", () => 
       { label: "line-continuation </st\\\\\\nyle>", css: `</st\\\nyle><img src="${UNTRUSTED_ORIGIN}/x.png">` },
       { label: "uppercase </STYLE>", css: `\\3c /STYLE><svg></svg>` },
       { label: "spaced < /style>", css: `< /style><img src="${UNTRUSTED_ORIGIN}/x.png">` },
+      { label: "nested <style> opening tag", css: `.a{color:red}<style>.b{color:blue}` },
+      { label: "uppercase nested <STYLE> opening tag", css: `.a{color:red}<STYLE>.b{color:blue}` },
     ];
 
     for (const { label, css } of breakoutPayloads) {
@@ -508,20 +511,21 @@ describe("Structured fuzzing: CSS quote-breakout, string-literal lexer, and nest
     }
   });
 
-  it("preserves inert CSS string literals containing /* and @import, closes @media blocks, handles ) in image-set URLs and src(var(--x))", () => {
-    // Inert comment inside string literal preserved
+  it("rejects /* and @import inside CSS string literals fail-closed, closes @media blocks, handles ) in image-set URLs and src(var(--x))", () => {
+    // Comment markers inside string literals are rejected fail-closed because downstream
+    // inline style parsers can strip /* ... */ across quote boundaries
     const commentInStr = wrapInRoot(
       makeEl("div", { style: 'content: "a/*b"; color: red;' }),
     );
     const html1 = runAndVerify(commentInStr, strictOpts, "comment inside string literal");
-    expect(html1).toContain("color: red");
+    expect(html1).toBe("<div></div>");
 
-    // Inert @import inside string literal preserved
+    // @import inside string literals is rejected fail-closed to prevent CSS preload-scanner quote desync
     const importInStr = wrapInRoot(
       makeEl("style", {}, [{ type: "text", value: 'a { content: "@import x"; } b { color: red; }' }]),
     );
     const html2 = runAndVerify(importInStr, strictOpts, "@import inside string literal");
-    expect(html2).toContain("b { color: red; }");
+    expect(html2).toBe("<style></style>");
 
     // @import without trailing ';' inside @media stops at '}' leaving '}' intact
     const mediaImport = wrapInRoot(
@@ -1123,5 +1127,450 @@ describe("Structured fuzzing: CSS vendor prefixes, element(#id), and <form> / in
     expect(json).not.toContain("host-form");
     expect(json).not.toContain("autoFocus");
     expect(json).not.toContain("popover");
+  });
+});
+
+// ============================================================================
+// Suite AY: CSS token gluing, comment-marker quote-flip, <meta refresh>
+//           2-pass idempotency, and <td>/<th> align allowlisting
+// ============================================================================
+
+describe("Structured fuzzing: CSS token separation, comment markers, <meta refresh> idempotency, and table cell align", () => {
+  const strictOpts: HardenOptions = {
+    defaultOrigin: TRUSTED_ORIGIN,
+    allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/docs`],
+    allowedImagePrefixes: [`${TRUSTED_ORIGIN}/images`],
+    allowDataImages: false,
+  };
+
+  it("prevents CSS token gluing and guarantees 2-pass idempotency across cross-fade, filter, image-set, and url()", () => {
+    const cases: Array<{ label: string; css: string; expectAllowed?: string }> = [
+      {
+        label: "cross-fade disallowed quoted string glued to url()",
+        css: `background-image: cross-fade(50% "${UNTRUSTED_ORIGIN}/probe"url("${UNTRUSTED_ORIGIN}/probe"), red);`,
+      },
+      {
+        label: "cross-fade ident glued to allowed quoted string",
+        css: `background-image: cross-fade(50% foo"${TRUSTED_ORIGIN}/images/ok.png", red);`,
+        expectAllowed: `${TRUSTED_ORIGIN}/images/ok.png`,
+      },
+      {
+        label: "filter disallowed url() glued to allowed url()",
+        css: `background-image: filter(url(${UNTRUSTED_ORIGIN}/probe)url(${TRUSTED_ORIGIN}/images/ok.png), blur(1px));`,
+        expectAllowed: `${TRUSTED_ORIGIN}/images/ok.png`,
+      },
+      {
+        label: "image-set rewritten to none glued to url()",
+        css: `background-image: image-set("${UNTRUSTED_ORIGIN}/probe" 1x)url("${UNTRUSTED_ORIGIN}/probe");`,
+      },
+      {
+        label: "cross-fade with var() rewritten to none glued to url()",
+        css: `background-image: cross-fade(var(--a))url("${UNTRUSTED_ORIGIN}/probe");`,
+      },
+      {
+        label: "ident before stripped @import glued to url()",
+        css: `foo@import "${UNTRUSTED_ORIGIN}/a.css";url("${UNTRUSTED_ORIGIN}/probe");`,
+      },
+      {
+        label: "cross-fade with image-set() adjacent to quoted URL",
+        css: `background-image: cross-fade(50% image-set("${TRUSTED_ORIGIN}/images/a.png" 1x)"${TRUSTED_ORIGIN}/images/c.png");`,
+        expectAllowed: `${TRUSTED_ORIGIN}/images/c.png`,
+      },
+      {
+        label: "cross-fade with image-set() adjacent to disallowed quoted URL",
+        css: `background-image: cross-fade(50% image-set("${TRUSTED_ORIGIN}/images/a.png" 1x)"${UNTRUSTED_ORIGIN}/probe");`,
+        expectAllowed: `${TRUSTED_ORIGIN}/images/a.png`,
+      },
+    ];
+
+    for (const { label, css, expectAllowed } of cases) {
+      const pass1 = sanitizeCssValue(
+        css,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+      );
+      const pass2 = sanitizeCssValue(
+        pass1,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+      );
+      expect(pass1, `${label}: leaked untrusted origin`).not.toContain(
+        UNTRUSTED_ORIGIN,
+      );
+      expect(pass2, `${label}: not 2-pass idempotent`).toBe(pass1);
+      if (expectAllowed) {
+        expect(pass1, `${label}: dropped allowed URL`).toContain(expectAllowed);
+      }
+
+      const tree = wrapInRoot(makeEl("div", { style: css }));
+      const html1 = runAndVerify(tree, strictOpts, `token gluing pass 1: ${label}`);
+      const html2 = unified()
+        .use(rehypeStringify)
+        .stringify(harden(strictOpts)(tree) as HastRoot);
+      expect(html1, `${label}: HTML leaked untrusted origin`).not.toContain(
+        UNTRUSTED_ORIGIN,
+      );
+      expect(html2, `${label}: HTML not 2-pass idempotent`).toBe(html1);
+    }
+  });
+
+  it("blocks /* and */ unconditionally in CSS while preserving allowed URLs containing /* or */ via %2A encoding", () => {
+    const commentFlipPayloads = [
+      `--a: "a/*" '*/"; background-image: url(${UNTRUSTED_ORIGIN}/probe); --b: "/*' "*/b"`,
+      `content: "/*"; background: url(${UNTRUSTED_ORIGIN}/probe); content: "*/";`,
+      `content: "\\2f\\2a"; color: red;`,
+      `content: "*/"; color: red;`,
+    ];
+
+    for (const css of commentFlipPayloads) {
+      const sanitized = sanitizeCssValue(
+        css,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+      );
+      expect(sanitized).toBe("");
+
+      const tree = wrapInRoot(makeEl("div", { style: css }));
+      const html = runAndVerify(tree, strictOpts, `comment marker CSS: ${css}`);
+      expect(html).not.toContain(UNTRUSTED_ORIGIN);
+      expect(html).not.toContain("/*");
+      expect(html).not.toContain("*/");
+      expect((tree.children[0] as Element).properties.style).toBeUndefined();
+    }
+
+    const allowedStarCases = [
+      {
+        css: `background-image: url("${TRUSTED_ORIGIN}/images/ok/*");`,
+        expected: `background-image: url("${TRUSTED_ORIGIN}/images/ok/%2A");`,
+      },
+      {
+        css: `background-image: url("${TRUSTED_ORIGIN}/images/ok/a*/b");`,
+        expected: `background-image: url("${TRUSTED_ORIGIN}/images/ok/a%2A/b");`,
+      },
+      {
+        css: `background-image: image-set("${TRUSTED_ORIGIN}/images/ok/*" 1x);`,
+        expected: `background-image: image-set(url("${TRUSTED_ORIGIN}/images/ok/%2A") 1x);`,
+      },
+      {
+        css: `background-image: cross-fade(50% "${TRUSTED_ORIGIN}/images/ok/*", red);`,
+        expected: `background-image: cross-fade(50% url("${TRUSTED_ORIGIN}/images/ok/%2A"), red);`,
+      },
+      {
+        css: `background-image: url("${TRUSTED_ORIGIN}/images/a/*/b");`,
+        expected: `background-image: url("${TRUSTED_ORIGIN}/images/a/%2A/b");`,
+      },
+      {
+        css: `background-image: url("${TRUSTED_ORIGIN}/images/a/**/b");`,
+        expected: `background-image: url("${TRUSTED_ORIGIN}/images/a/%2A%2A/b");`,
+      },
+    ];
+
+    for (const { css, expected } of allowedStarCases) {
+      const pass1 = sanitizeCssValue(
+        css,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+      );
+      const pass2 = sanitizeCssValue(
+        pass1,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+      );
+      expect(pass1).toBe(expected);
+      expect(pass2).toBe(pass1);
+      expect(pass1).not.toContain("/*");
+      expect(pass1).not.toContain("*/");
+    }
+
+    // Unsafe '*' in hostname fails closed even under wildcard allowedImagePrefixes; valid host with /* and */ stays 2-pass idempotent
+    const hostStarCss = `background: url("https://app.examp*e/a/*b*/c");`;
+    expect(sanitizeCssValue(hostStarCss, ["*"], TRUSTED_ORIGIN, false)).toBe(
+      "background: none;",
+    );
+    const pathCommentCss = `background: url("https://app.example/a/*b*/c");`;
+    const pathPass1 = sanitizeCssValue(pathCommentCss, ["*"], TRUSTED_ORIGIN, false);
+    const pathPass2 = sanitizeCssValue(pathPass1, ["*"], TRUSTED_ORIGIN, false);
+    expect(pathPass1).toBe(`background: url("https://app.example/a/%2Ab%2A/c");`);
+    expect(pathPass2).toBe(pathPass1);
+    expect(pathPass1).not.toContain("/*");
+    expect(pathPass1).not.toContain("*/");
+  });
+
+  it("keeps <meta http-equiv=refresh> strictly 2-pass idempotent when URLs contain separators or quotes", () => {
+    const cases = [
+      {
+        input: `5; url="${TRUSTED_ORIGIN}/docs/a;b"`,
+        expected: `5; url="${TRUSTED_ORIGIN}/docs/a;b"`,
+      },
+      {
+        input: `5; url="${TRUSTED_ORIGIN}/docs/a,b"`,
+        expected: `5; url="${TRUSTED_ORIGIN}/docs/a,b"`,
+      },
+      {
+        input: `5; url="${TRUSTED_ORIGIN}/docs/a'b"`,
+        expected: `5; url="${TRUSTED_ORIGIN}/docs/a'b"`,
+      },
+      {
+        input: `5; url='${TRUSTED_ORIGIN}/docs/a;b'`,
+        expected: `5; url="${TRUSTED_ORIGIN}/docs/a;b"`,
+      },
+      {
+        input: `5; url="${TRUSTED_ORIGIN}/docs/plain"`,
+        expected: `5; url=${TRUSTED_ORIGIN}/docs/plain`,
+      },
+    ];
+
+    for (const { input, expected } of cases) {
+      const pass1 = sanitizeMetaRefreshContent(
+        input,
+        [`${TRUSTED_ORIGIN}/docs`],
+        TRUSTED_ORIGIN,
+      );
+      expect(pass1).toBe(expected);
+      const pass2 = sanitizeMetaRefreshContent(
+        pass1!,
+        [`${TRUSTED_ORIGIN}/docs`],
+        TRUSTED_ORIGIN,
+      );
+      expect(pass2).toBe(pass1);
+
+      const tree = wrapInRoot(
+        makeEl("meta", { httpEquiv: "refresh", content: input }),
+      );
+      const html1 = runAndVerify(tree, strictOpts, `meta refresh pass 1: ${input}`);
+      const html2 = unified()
+        .use(rehypeStringify)
+        .stringify(harden(strictOpts)(tree) as HastRoot);
+      expect(html2).toBe(html1);
+      expect((tree.children[0] as Element).properties.content).toBe(expected);
+    }
+  });
+
+  it("allowlists align on <td> and <th> and strips invalid, duplicate, or CSS-injecting values", () => {
+    for (const tag of ["td", "th"] as const) {
+      for (const badAlign of [
+        `left; background-image: url(${UNTRUSTED_ORIGIN}/probe)`,
+        `center; background: url(${UNTRUSTED_ORIGIN}/probe)`,
+        "middle",
+        "top",
+        "\u000bcenter",
+        "",
+      ]) {
+        const tree = wrapInRoot(
+          makeEl("table", {}, [
+            makeEl("tr", {}, [
+              makeEl(tag, { align: badAlign }, [{ type: "text", value: "cell" }]),
+            ]),
+          ]),
+        );
+        const html = runAndVerify(tree, strictOpts, `<${tag} align=${JSON.stringify(badAlign)}>`);
+        expect(html).not.toContain("align");
+        expect(html).not.toContain(UNTRUSTED_ORIGIN);
+      }
+
+      // Duplicate case variants fail closed
+      const dupTree = wrapInRoot(
+        makeEl("table", {}, [
+          makeEl("tr", {}, [
+            makeEl(tag, { align: "left", ALIGN: "right" }, [
+              { type: "text", value: "cell" },
+            ]),
+          ]),
+        ]),
+      );
+      const dupHtml = runAndVerify(dupTree, strictOpts, `<${tag}> duplicate align`);
+      expect(dupHtml).not.toContain("align");
+
+      // Valid values are preserved and normalized
+      for (const [raw, normalized] of [
+        ["left", "left"],
+        [" CENTER ", "center"],
+        ["Right", "right"],
+        ["justify", "justify"],
+        ["char", "char"],
+      ] as const) {
+        const validTree = wrapInRoot(
+          makeEl("table", {}, [
+            makeEl("tr", {}, [
+              makeEl(tag, { ALIGN: raw }, [{ type: "text", value: "cell" }]),
+            ]),
+          ]),
+        );
+        const html = runAndVerify(validTree, strictOpts, `<${tag} align=${raw}>`);
+        expect(html).toContain(`align="${normalized}"`);
+      }
+    }
+
+    // MDX JSX <td> with expression or malicious align is stripped, valid align preserved
+    const mdxTree = {
+      type: "root",
+      children: [
+        {
+          type: "mdxJsxFlowElement",
+          name: "td",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "align",
+              value: `left; background-image: url(${UNTRUSTED_ORIGIN}/probe)`,
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "th",
+          attributes: [
+            {
+              type: "mdxJsxAttribute",
+              name: "align",
+              value: { type: "mdxJsxAttributeValueExpression", value: "'left'" },
+            },
+          ],
+          children: [],
+        },
+        {
+          type: "mdxJsxFlowElement",
+          name: "td",
+          attributes: [
+            { type: "mdxJsxAttribute", name: "align", value: "center" },
+          ],
+          children: [],
+        },
+      ],
+    } as unknown as HastRoot;
+    harden(strictOpts)(mdxTree);
+    const mdxChildren = mdxTree.children as Array<{
+      attributes: Array<{ name: string; value: unknown }>;
+    }>;
+    expect(mdxChildren[0].attributes).toHaveLength(0);
+    expect(mdxChildren[1].attributes).toHaveLength(0);
+    expect(mdxChildren[2].attributes).toEqual([
+      { type: "mdxJsxAttribute", name: "align", value: "center" },
+    ]);
+  });
+
+  it("blocks @import unconditionally in CSS (including inside quoted strings) to defeat preload-scanner quote desync", () => {
+    const denyAllOpts: HardenOptions = {
+      defaultOrigin: TRUSTED_ORIGIN,
+      allowedLinkPrefixes: [],
+      allowedImagePrefixes: [],
+      allowDataImages: false,
+    };
+
+    const stylePayloads = [
+      `@a"; @import '${UNTRUSTED_ORIGIN}/p1.css'; "`,
+      `@a"; @import url(${UNTRUSTED_ORIGIN}/p2.css); "`,
+      `@a'; @import "${UNTRUSTED_ORIGIN}/p7.css"; '`,
+    ];
+
+    for (const css of stylePayloads) {
+      const tree = wrapInRoot(makeEl("style", {}, [{ type: "text", value: css }]));
+      const html = runAndVerify(tree, denyAllOpts, `preload-scanner <style>: ${css}`);
+      expect(html).toBe("<style></style>");
+      expect(html.toLowerCase()).not.toContain("@import");
+      expect(html).not.toContain(UNTRUSTED_ORIGIN);
+    }
+
+    const inlineTree = wrapInRoot(
+      makeEl("div", {
+        style: `--x: '@import url(${UNTRUSTED_ORIGIN}/p3.css)'`,
+      }),
+    );
+    const inlineHtml = runAndVerify(inlineTree, denyAllOpts, "preload-scanner inline style");
+    expect(inlineHtml).toBe("<div></div>");
+    expect(inlineHtml.toLowerCase()).not.toContain("@import");
+    expect(inlineHtml).not.toContain(UNTRUSTED_ORIGIN);
+    expect((inlineTree.children[0] as Element).properties.style).toBeUndefined();
+  });
+
+  it("fails closed on non-string and throwing Proxy inputs to sanitizeCssValue and sanitizeMetaRefreshContent", () => {
+    const throwingProxy = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("boom");
+        },
+      },
+    );
+    for (const bad of [null, undefined, 42, {}, throwingProxy]) {
+      expect(
+        sanitizeCssValue(
+          bad as unknown as string,
+          [`${TRUSTED_ORIGIN}/images`],
+          TRUSTED_ORIGIN,
+          false,
+        ),
+      ).toBe("");
+      expect(
+        sanitizeMetaRefreshContent(
+          bad as unknown as string,
+          [`${TRUSTED_ORIGIN}/docs`],
+          TRUSTED_ORIGIN,
+        ),
+      ).toBeNull();
+    }
+  });
+
+  it("disallows data:image/* inside @font-face and @color-profile even when allowDataImages is true while preserving normal CSS data:image/*", () => {
+    const dataImgOpts: HardenOptions = {
+      defaultOrigin: TRUSTED_ORIGIN,
+      allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/docs`],
+      allowedImagePrefixes: [`${TRUSTED_ORIGIN}/images`],
+      allowDataImages: true,
+    };
+    const svgData = "data:image/svg+xml;base64,PHN2Zy8+";
+    const pngData = "data:image/png;base64,iVBORw0KGgo=";
+    const css = [
+      `@font-face { font-family: evil; src: url("${svgData}"); }`,
+      `@font-face { font-family: evil2; src: url("${pngData}"); }`,
+      `@color-profile --p { src: url("${pngData}"); }`,
+      `div { background-image: url("${pngData}"); }`,
+    ].join(" ");
+
+    const styleTree = wrapInRoot(makeEl("style", {}, [{ type: "text", value: css }]));
+    const html = runAndVerify(styleTree, dataImgOpts, "@font-face/@color-profile data:image block");
+    expect(html).not.toContain(svgData);
+    expect(html).toContain("@font-face { font-family: evil; src: none; }");
+    expect(html).toContain("@font-face { font-family: evil2; src: none; }");
+    expect(html).toContain("@color-profile --p { src: none; }");
+    expect(html).toContain(`div { background-image: url("${pngData}"); }`);
+
+    // image-set() with data:image/* inside @font-face / @color-profile collapses to none on Pass 1 (2-pass idempotent)
+    const imageSetCases = [
+      {
+        input: `@font-face { src: image-set("${pngData}" 1x); }`,
+        expected: "@font-face { src: none; }",
+      },
+      {
+        input: `@font-face { src: image-set(url("${pngData}") 1x); }`,
+        expected: "@font-face { src: none; }",
+      },
+      {
+        input: `@color-profile --p { src: image-set("${pngData}" 1x); }`,
+        expected: "@color-profile --p { src: none; }",
+      },
+    ];
+    for (const { input, expected } of imageSetCases) {
+      const pass1 = sanitizeCssValue(
+        input,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        true,
+      );
+      const pass2 = sanitizeCssValue(
+        pass1,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        true,
+      );
+      expect(pass1).toBe(expected);
+      expect(pass2).toBe(pass1);
+    }
   });
 });

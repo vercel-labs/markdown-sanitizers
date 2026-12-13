@@ -139,7 +139,11 @@ export function parseSrcsetUrls(srcset: string): string[] {
     while (i < len && !/\s/.test(srcset[i])) i++;
     let url = srcset.slice(urlStart, i);
     if (url.endsWith(",")) {
-      url = url.replace(/,+$/, "");
+      let end = url.length;
+      while (end > 0 && url.charCodeAt(end - 1) === 44) {
+        end--;
+      }
+      url = url.slice(0, end);
       if (url) urls.push(url);
       continue;
     }
@@ -176,6 +180,51 @@ export function matchesAllowedPrefixes(
   } catch {
     return false;
   }
+}
+
+function extractCssUrls(css: string): string[] {
+  const urls: string[] = [];
+  const lower = css.toLowerCase();
+  const len = css.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const start = lower.indexOf("url(", pos);
+    if (start === -1) break;
+    let i = start + 4;
+    while (i < len && /\s/.test(css[i])) i++;
+    if (i >= len) break;
+
+    const ch = css[i];
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i++;
+      const closeQuote = css.indexOf(quote, i);
+      if (closeQuote === -1) {
+        pos = i;
+        continue;
+      }
+      const rawUrl = css.slice(i, closeQuote).trim();
+      i = closeQuote + 1;
+      while (i < len && /\s/.test(css[i])) i++;
+      if (i < len && css[i] === ")") {
+        if (rawUrl) urls.push(rawUrl);
+        pos = i + 1;
+      } else {
+        pos = i;
+      }
+    } else {
+      const closeParen = css.indexOf(")", i);
+      if (closeParen === -1) break;
+      const rawUrl = css.slice(i, closeParen).trim();
+      if (rawUrl && !rawUrl.includes("'") && !rawUrl.includes('"')) {
+        urls.push(rawUrl);
+      }
+      pos = closeParen + 1;
+    }
+  }
+
+  return urls;
 }
 
 export function assertUniversalInvariants(
@@ -247,11 +296,8 @@ export function assertUniversalInvariants(
     // Check CSS style attribute and <style> element for untrusted url(...) / @import
     const styleAttr = el.getAttribute("style");
     if (styleAttr) {
-      const cssUrls = Array.from(
-        styleAttr.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi),
-      );
-      for (const match of cssUrls) {
-        const cssUrl = match[2].trim();
+      const cssUrls = extractCssUrls(styleAttr);
+      for (const cssUrl of cssUrls) {
         const scheme = extractScheme(cssUrl);
         if (scheme && (DANGEROUS_SCHEMES.has(scheme) || scheme === "data:")) {
           throw new Error(
@@ -277,11 +323,8 @@ export function assertUniversalInvariants(
           `[${context}] CSS @import leaked inside <style>: ${cssText}`,
         );
       }
-      const cssUrls = Array.from(
-        cssText.matchAll(/url\(\s*(['"]?)([^)'"]+)\1\s*\)/gi),
-      );
-      for (const match of cssUrls) {
-        const cssUrl = match[2].trim();
+      const cssUrls = extractCssUrls(cssText);
+      for (const cssUrl of cssUrls) {
         const scheme = extractScheme(cssUrl);
         if (scheme && (DANGEROUS_SCHEMES.has(scheme) || scheme === "data:")) {
           throw new Error(

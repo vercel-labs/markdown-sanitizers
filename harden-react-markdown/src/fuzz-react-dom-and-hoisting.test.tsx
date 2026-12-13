@@ -5,6 +5,7 @@ import { render } from "@testing-library/react";
 import { type Options } from "react-markdown";
 import rehypeRaw from "rehype-raw";
 import hardenReactMarkdown, { type BlockPolicyType } from "./index";
+import { postHardenTreePlugin } from "./post-harden-plugin";
 import {
   HardenedReactMarkdown,
   TRUSTED_ORIGIN,
@@ -1806,6 +1807,1969 @@ describe("React 19 DOM, Hoisting, Namespaces & Form-Prop Fuzzing", () => {
           );
           assertUniversalInvariants(domContainer, opts, `dom-prop37:${md}`);
           unmount();
+        }
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("38. Inline style parser-differential defense & table-cell align allowlist", () => {
+    it("strips /* */ quote-parity, CSS if(), backslash-newline, non-string, and duplicate style payloads in SSR and client DOM", () => {
+      const styleCases: ReadonlyArray<{
+        label: string;
+        allowedImagePrefixes: string[];
+        style: string;
+      }> = [
+        {
+          label: "comment-quote-parity-empty-prefixes",
+          allowedImagePrefixes: [],
+          style: `font-family: "/*" '*/' "; background-image: url(https://disallowed.example/probe); --x: "`,
+        },
+        {
+          label: "comment-quote-parity-trusted-prefixes",
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+          style: `background-image: url("${TRUSTED_ORIGIN}/a/*"); font-family: '*/' "; background-image: url(https://disallowed.example/probe); --x: "`,
+        },
+        {
+          label: "comment-quote-parity-css-if",
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+          style: `color: if(style(--x: "/*"): red; style(--y: "*/; background-image: url(https://disallowed.example/probe)"): blue)`,
+        },
+        {
+          label: "css-if-paren-semicolon-split",
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+          style: `color: if(style(--x: 1): red; background-image: url(https://disallowed.example/probe))`,
+        },
+      ];
+
+      for (const tc of styleCases) {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: tc.allowedImagePrefixes,
+        };
+        const md = `<div style='${tc.style.replace(/'/g, "&#39;")}'>box</div>`;
+
+        const { html: ssrHtml, container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        assertUniversalInvariants(ssrContainer, opts, `ssr-${tc.label}`);
+        expect(ssrHtml.toLowerCase()).not.toContain("disallowed.example");
+        expect(ssrHtml.toLowerCase()).not.toContain("evil.example");
+        expect(ssrContainer.querySelector("div")?.getAttribute("style")).toBeNull();
+
+        const { container: domContainer, unmount } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {md}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(domContainer, opts, `dom-${tc.label}`);
+        expect(domContainer.innerHTML.toLowerCase()).not.toContain("disallowed.example");
+        expect(domContainer.innerHTML.toLowerCase()).not.toContain("evil.example");
+        expect(domContainer.querySelector("div")?.getAttribute("style")).toBeNull();
+        unmount();
+      }
+
+      // Non-string style object and duplicate case-insensitive style keys fail closed,
+      // while normal safe inline style survives end-to-end in SSR and client DOM.
+      const injectWeirdStyles = () => (tree: any) => {
+        tree.children.push(
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "obj-style",
+              style: { backgroundImage: "url(https://evil.example/obj.png)" },
+            },
+            children: [{ type: "text", value: "obj" }],
+          },
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "dup-style",
+              style: "color: red",
+              STYLE: "background-image: url(https://evil.example/dup.png)",
+            },
+            children: [{ type: "text", value: "dup" }],
+          },
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "safe-style",
+              style: `color: red; background-image: url("${TRUSTED_ORIGIN}/ok.png")`,
+            },
+            children: [{ type: "text", value: "safe" }],
+          },
+        );
+      };
+
+      const pluginOpts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+      };
+
+      const { html: pluginSsrHtml, container: pluginSsr } = renderToDom(
+        { ...pluginOpts, rehypePlugins: [injectWeirdStyles] },
+        "ok",
+      );
+      expect(pluginSsrHtml.toLowerCase()).not.toContain("evil.example");
+      expect(pluginSsr.querySelector("#obj-style")?.getAttribute("style")).toBeNull();
+      expect(pluginSsr.querySelector("#dup-style")?.getAttribute("style")).toBeNull();
+      expect(pluginSsr.querySelector("#safe-style")?.getAttribute("style")).toContain("color:red");
+
+      const { container: pluginDom, unmount: unmountPlugin } = render(
+        <HardenedReactMarkdown {...pluginOpts} rehypePlugins={[injectWeirdStyles]}>
+          {"ok"}
+        </HardenedReactMarkdown>,
+      );
+      expect(pluginDom.innerHTML.toLowerCase()).not.toContain("evil.example");
+      expect(pluginDom.querySelector("#obj-style")?.getAttribute("style")).toBeNull();
+      expect(pluginDom.querySelector("#dup-style")?.getAttribute("style")).toBeNull();
+      expect(
+        (pluginDom.querySelector("#safe-style") as HTMLElement | null)?.style.color,
+      ).toBe("red");
+      unmountPlugin();
+
+      // Direct postHardenTreePlugin defense-in-depth on raw backslash-newline / unclosed-quote styles
+      const rawTree = {
+        type: "root",
+        children: [
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "bsnl",
+              style:
+                '--x: "foo\\\nbar; background-image: url(https://evil.example/bsnl.png); --y: "',
+            },
+            children: [],
+          },
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "bsu2028",
+              style:
+                '--x: "foo\\\u2028bar; background-image: url(https://evil.example/ls.png); --y: "',
+            },
+            children: [],
+          },
+          {
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "unclosed",
+              style:
+                '--x: "unclosed; background-image: url(https://evil.example/u.png)',
+            },
+            children: [],
+          },
+        ],
+      };
+      postHardenTreePlugin({ allowBlob: false })(rawTree);
+      for (const node of rawTree.children) {
+        expect(node.properties.style).toBeUndefined();
+      }
+    });
+
+    it("allowlists td/th align attributes fail-closed while preserving valid alignment values in SSR and client DOM", () => {
+      const opts: InvariantOptions = {
+        defaultOrigin: TRUSTED_ORIGIN,
+        allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+      };
+
+      const md = [
+        "<table>",
+        "  <thead>",
+        '    <tr><th align="center; background-image: url(https://disallowed.example/th-probe)">Bad TH</th><th align="  CENTER ">Good TH</th></tr>',
+        "  </thead>",
+        "  <tbody>",
+        '    <tr><td align="left; background-image: url(https://evil.example/td-probe)">Bad TD</td><td align="right">Good TD</td></tr>',
+        "  </tbody>",
+        "</table>",
+      ].join("\n");
+
+      const { html: ssrHtml, container: ssrContainer } = renderToDom(
+        { ...opts, rehypePlugins: [rehypeRaw] },
+        md,
+      );
+      assertUniversalInvariants(ssrContainer, opts, "ssr-table-align");
+      expect(ssrHtml.toLowerCase()).not.toContain("disallowed.example");
+      expect(ssrHtml.toLowerCase()).not.toContain("evil.example");
+
+      const ssrThs = Array.from(ssrContainer.querySelectorAll("th"));
+      const ssrTds = Array.from(ssrContainer.querySelectorAll("td"));
+      expect(ssrThs[0]?.getAttribute("style")).toBeNull();
+      expect(ssrThs[1]?.getAttribute("style")).toContain("text-align:center");
+      expect(ssrTds[0]?.getAttribute("style")).toBeNull();
+      expect(ssrTds[1]?.getAttribute("style")).toContain("text-align:right");
+
+      const { container: domContainer, unmount } = render(
+        <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+          {md}
+        </HardenedReactMarkdown>,
+      );
+      assertUniversalInvariants(domContainer, opts, "dom-table-align");
+      expect(domContainer.innerHTML.toLowerCase()).not.toContain("disallowed.example");
+      expect(domContainer.innerHTML.toLowerCase()).not.toContain("evil.example");
+
+      const domThs = Array.from(domContainer.querySelectorAll("th")) as HTMLElement[];
+      const domTds = Array.from(domContainer.querySelectorAll("td")) as HTMLElement[];
+      expect(domThs[0]?.getAttribute("style")).toBeNull();
+      expect(domThs[1]?.style.textAlign).toBe("center");
+      expect(domTds[0]?.getAttribute("style")).toBeNull();
+      expect(domTds[1]?.style.textAlign).toBe("right");
+      unmount();
+
+      // Duplicate case-insensitive align keys on <td> / <th> must fail closed
+      const injectDupAlign = () => (tree: any) => {
+        tree.children.push({
+          type: "element",
+          tagName: "table",
+          properties: {},
+          children: [
+            {
+              type: "element",
+              tagName: "tbody",
+              properties: {},
+              children: [
+                {
+                  type: "element",
+                  tagName: "tr",
+                  properties: {},
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "td",
+                      properties: {
+                        align: "left",
+                        ALIGN: "right; background-image: url(https://evil.example/dup-align)",
+                      },
+                      children: [{ type: "text", value: "dup-align" }],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      };
+
+      const { html: dupSsrHtml, container: dupSsr } = renderToDom(
+        { ...opts, rehypePlugins: [injectDupAlign] },
+        "ok",
+      );
+      expect(dupSsrHtml.toLowerCase()).not.toContain("evil.example");
+      expect(dupSsr.querySelector("td")?.getAttribute("style")).toBeNull();
+      expect(dupSsr.querySelector("td")?.getAttribute("align")).toBeNull();
+    });
+
+    it("strips Object.prototype and CSSStyleDeclaration property names from inline style in SSR and client DOM while preserving benign CSS", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const forbiddenStyles = [
+          "has-own-property: x",
+          "HAS-OWN-PROPERTY: x",
+          "hasOwnProperty: x",
+          "length: 1",
+          "parent-rule: 1",
+          "set-property: x; --a: 1",
+          "background-color: blue; css-text: color: rgb(1, 2, 3)",
+          "c-s-s-text: color: red",
+          "css-rules: x",
+          "0: x",
+          "42: x",
+          "-0: x",
+          "*color: red",
+          "__proto__: x",
+          "constructor: x",
+          "remove-property: x",
+          "get-property-value: x",
+          "item: x",
+        ];
+
+        for (const badStyle of forbiddenStyles) {
+          const md = `<div style="${badStyle}">bad</div>`;
+
+          const { container: ssrContainer } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(ssrContainer, opts, `ssr-style-prop:${badStyle}`);
+          expect(
+            ssrContainer.querySelector("div")?.getAttribute("style"),
+            `SSR should strip style="${badStyle}"`,
+          ).toBeNull();
+
+          const { container: domContainer, unmount } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(domContainer, opts, `dom-style-prop:${badStyle}`);
+          expect(
+            domContainer.querySelector("div")?.getAttribute("style"),
+            `DOM should strip style="${badStyle}"`,
+          ).toBeNull();
+          unmount();
+        }
+
+        // Benign CSS (including vendor prefixes, float, and custom properties) survives cleanly
+        const benignMd = `<div style="-webkit-line-clamp: 2; --my_var: 1px; color: red; float: left; --length: 10px">ok</div>`;
+        const { container: benignSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          benignMd,
+        );
+        const benignSsrStyle = benignSsr.querySelector("div")?.getAttribute("style") ?? "";
+        expect(benignSsrStyle).toContain("-webkit-line-clamp:2");
+        expect(benignSsrStyle).toContain("--my_var:1px");
+        expect(benignSsrStyle).toContain("color:red");
+        expect(benignSsrStyle).toContain("float:left");
+        expect(benignSsrStyle).toContain("--length:10px");
+
+        const { container: benignDom, unmount: unmountBenign } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {benignMd}
+          </HardenedReactMarkdown>,
+        );
+        const benignEl = benignDom.querySelector("div") as HTMLElement | null;
+        expect(benignEl?.style.color).toBe("red");
+        expect(benignEl?.style.cssFloat).toBe("left");
+        expect(benignEl?.style.getPropertyValue("--my_var")).toBe("1px");
+        expect(benignEl?.style.getPropertyValue("--length")).toBe("10px");
+        unmountBenign();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("39. Nested <p> and block-element normalization inside <p><math>", () => {
+    it("renders unclosed streaming <math><mi>a, nested <p>, and <annotation-xml><div> inside Markdown <p> with zero React console.error calls", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const cases = [
+          "<math><mi>a",
+          "<math><mi><p>a</p></mi></math>",
+          '<math><annotation-xml encoding="text/html"><div>a</div></annotation-xml></math>',
+        ];
+
+        for (const md of cases) {
+          const { container: ssrContainer } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(ssrContainer, opts, `ssr-math-p:${md}`);
+          expect(ssrContainer.textContent).toContain("a");
+          expect(ssrContainer.querySelector("math p")).toBeNull();
+          expect(ssrContainer.querySelector("math div")).toBeNull();
+
+          const { container: domContainer, unmount } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(domContainer, opts, `dom-math-p:${md}`);
+          expect(domContainer.textContent).toContain("a");
+          expect(domContainer.querySelector("math p")).toBeNull();
+          expect(domContainer.querySelector("math div")).toBeNull();
+          unmount();
+        }
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("40. Custom-element ARIA Element Reflection & ariaNotify allowlist", () => {
+    it("strips W3C ARIA Element Reflection props and ariaNotify on custom elements while preserving safe ARIA and data-* props in SSR and client DOM", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const dangerousAriaProps = [
+          "ariaActiveDescendantElement",
+          "ariaControlsElements",
+          "ariaDescribedByElements",
+          "ariaDetailsElements",
+          "ariaErrorMessageElements",
+          "ariaFlowToElements",
+          "ariaLabelledByElements",
+          "ariaOwnsElements",
+          "ariaActionsElements",
+          "ariaNotify",
+        ] as const;
+
+        const injectCustomElement = () => (tree: any) => {
+          const properties: Record<string, string> = {
+            ariaLabel: "Card",
+            "aria-hidden": "true",
+            dataId: "42",
+          };
+          for (const prop of dangerousAriaProps) {
+            properties[prop] = "x";
+          }
+          tree.children.push({
+            type: "element",
+            tagName: "x-card",
+            properties,
+            children: [{ type: "text", value: "hello" }],
+          });
+        };
+
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const { html: ssrHtml, container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [injectCustomElement] },
+          "ok",
+        );
+        assertUniversalInvariants(ssrContainer, opts, "ssr-custom-aria-reflection");
+        const ssrCard = ssrContainer.querySelector("x-card");
+        expect(ssrCard).not.toBeNull();
+        expect(ssrCard?.getAttribute("aria-label")).toBe("Card");
+        expect(ssrCard?.getAttribute("aria-hidden")).toBe("true");
+        expect(ssrCard?.getAttribute("data-id")).toBe("42");
+        for (const prop of dangerousAriaProps) {
+          expect(ssrHtml.toLowerCase()).not.toContain(prop.toLowerCase());
+        }
+
+        const { container: domContainer, unmount } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[injectCustomElement]}>
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(domContainer, opts, "dom-custom-aria-reflection");
+        const domCard = domContainer.querySelector("x-card");
+        expect(domCard).not.toBeNull();
+        expect(domCard?.getAttribute("aria-label")).toBe("Card");
+        expect(domCard?.getAttribute("aria-hidden")).toBe("true");
+        expect(domCard?.getAttribute("data-id")).toBe("42");
+        for (const prop of dangerousAriaProps) {
+          expect(domContainer.innerHTML.toLowerCase()).not.toContain(
+            prop.toLowerCase(),
+          );
+        }
+        unmount();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("41. HTMLFormElement DOM-clobbering name/id stripping", () => {
+    it("strips clobbering name/id values on <form> descendants while preserving safe form field names and ids in SSR and client DOM", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const md = `<form><input name="nodeName" value="a"><input id="nodeType"><img name="ownerDocument" src="${TRUSTED_ORIGIN}/a.png" alt="pic"><input name="email" id="user-email"></form>`;
+
+        const { container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        assertUniversalInvariants(ssrContainer, opts, "ssr-form-clobber");
+        const ssrInputs = Array.from(ssrContainer.querySelectorAll("form input"));
+        const ssrImg = ssrContainer.querySelector("form img");
+        expect(ssrInputs).toHaveLength(3);
+        expect(ssrInputs[0]?.getAttribute("name")).toBeNull();
+        expect(ssrInputs[1]?.getAttribute("id")).toBeNull();
+        expect(ssrImg?.getAttribute("name")).toBeNull();
+        expect(ssrInputs[2]?.getAttribute("name")).toBe("email");
+        expect(ssrInputs[2]?.getAttribute("id")).toBe("user-email");
+
+        const { container: domContainer, unmount } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {md}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(domContainer, opts, "dom-form-clobber");
+        const domInputs = Array.from(domContainer.querySelectorAll("form input"));
+        const domImg = domContainer.querySelector("form img");
+        expect(domInputs).toHaveLength(3);
+        expect(domInputs[0]?.getAttribute("name")).toBeNull();
+        expect(domInputs[1]?.getAttribute("id")).toBeNull();
+        expect(domImg?.getAttribute("name")).toBeNull();
+        expect(domInputs[2]?.getAttribute("name")).toBe("email");
+        expect(domInputs[2]?.getAttribute("id")).toBe("user-email");
+        unmount();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("42. HTMLDocument clobbering, slot/tabindex tightening & scroll-to-text-fragment rejection", () => {
+    it("strips document-clobbering name/id, slot, positive/invalid tabindex, and #:~:text= fragments while preserving tabindex=0/-1 in SSR and client DOM", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const md = [
+          `<form name="createElement"><img name="body" src="${TRUSTED_ORIGIN}/a.png" alt="a"></form>`,
+          `<object name="cookie" id="scripts" data="${TRUSTED_ORIGIN}/o"></object>`,
+          `<embed name="body" id="domain" src="${TRUSTED_ORIGIN}/e" />`,
+          `<iframe name="createElement" src="${TRUSTED_ORIGIN}/f"></iframe>`,
+          `<div slot="host-slot" tabindex="5" id="bad-div">bad</div>`,
+          `<div tabindex="-1" id="ok-div">ok</div>`,
+          `<x-card slot="host-slot" tabindex="5" id="bad-card">bad-card</x-card>`,
+          `<x-card tabindex="0" id="ok-card">ok-card</x-card>`,
+          `<a href="#:~:text=secret" id="bad-frag">frag1</a>`,
+          `<a href="${TRUSTED_ORIGIN}/page#%3a~%3atext=secret" id="bad-frag-enc">frag2</a>`,
+          `<a href="${TRUSTED_ORIGIN}/page#%3a%7e%3atext=secret" id="bad-frag-enc2">frag3</a>`,
+          `<a href="#section-1" id="ok-frag">ok-frag</a>`,
+        ].join("\n");
+
+        const { container: ssrContainer } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          md,
+        );
+        assertUniversalInvariants(ssrContainer, opts, "ssr-doc-clobber-slot-tabindex");
+        expect(ssrContainer.querySelector("form")?.getAttribute("name")).toBeNull();
+        expect(ssrContainer.querySelector("img")?.getAttribute("name")).toBeNull();
+        expect(ssrContainer.querySelector("object")?.getAttribute("name")).toBeNull();
+        expect(ssrContainer.querySelector("object")?.getAttribute("id")).toBeNull();
+        expect(ssrContainer.querySelector("embed")?.getAttribute("name")).toBeNull();
+        expect(ssrContainer.querySelector("embed")?.getAttribute("id")).toBeNull();
+        expect(ssrContainer.querySelector("iframe")?.getAttribute("name")).toBeNull();
+        expect(ssrContainer.querySelector("#bad-div")?.getAttribute("slot")).toBeNull();
+        expect(ssrContainer.querySelector("#bad-div")?.getAttribute("tabindex")).toBeNull();
+        expect(ssrContainer.querySelector("#ok-div")?.getAttribute("tabindex")).toBe("-1");
+        expect(ssrContainer.querySelector("#bad-card")?.getAttribute("slot")).toBeNull();
+        expect(ssrContainer.querySelector("#bad-card")?.getAttribute("tabindex")).toBeNull();
+        expect(ssrContainer.querySelector("#ok-card")?.getAttribute("tabindex")).toBe("0");
+        expect(ssrContainer.querySelector("#bad-frag")?.getAttribute("href") ?? "").toBe("");
+        expect(ssrContainer.querySelector("#bad-frag-enc")?.getAttribute("href") ?? "").toBe("");
+        expect(ssrContainer.querySelector("#bad-frag-enc2")?.getAttribute("href") ?? "").toBe("");
+        expect(ssrContainer.querySelector("#ok-frag")?.getAttribute("href")).toBe("#section-1");
+
+        const { container: domContainer, unmount } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {md}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(domContainer, opts, "dom-doc-clobber-slot-tabindex");
+        expect(domContainer.querySelector("form")?.getAttribute("name")).toBeNull();
+        expect(domContainer.querySelector("img")?.getAttribute("name")).toBeNull();
+        expect(domContainer.querySelector("#bad-div")?.getAttribute("slot")).toBeNull();
+        expect(domContainer.querySelector("#bad-div")?.getAttribute("tabindex")).toBeNull();
+        expect(domContainer.querySelector("#ok-div")?.getAttribute("tabindex")).toBe("-1");
+        expect(domContainer.querySelector("#bad-card")?.getAttribute("slot")).toBeNull();
+        expect(domContainer.querySelector("#bad-card")?.getAttribute("tabindex")).toBeNull();
+        expect(domContainer.querySelector("#ok-card")?.getAttribute("tabindex")).toBe("0");
+        expect(domContainer.querySelector("#bad-frag")?.getAttribute("href") ?? "").toBe("");
+        expect(domContainer.querySelector("#bad-frag-enc")?.getAttribute("href") ?? "").toBe("");
+        expect(domContainer.querySelector("#bad-frag-enc2")?.getAttribute("href") ?? "").toBe("");
+        expect(domContainer.querySelector("#ok-frag")?.getAttribute("href")).toBe("#section-1");
+        unmount();
+
+        // Non-safe-integer numeric and string tabindex values must fail closed
+        const unsafeTabTree = {
+          type: "root",
+          children: [
+            {
+              type: "element",
+              tagName: "div",
+              properties: { id: "unsafe-num", tabIndex: -1e30 },
+              children: [],
+            },
+            {
+              type: "element",
+              tagName: "div",
+              properties: { id: "unsafe-str", tabindex: "-9999999999999999999999" },
+              children: [],
+            },
+          ],
+        };
+        postHardenTreePlugin({ allowBlob: false })(unsafeTabTree);
+        expect(unsafeTabTree.children[0].properties.tabIndex).toBeUndefined();
+        expect(unsafeTabTree.children[1].properties.tabindex).toBeUndefined();
+
+        // Host-DOM hijack defense: radio <input name>, <map name/id>, <a name>, and anchor="..."
+        const hijackMd = [
+          `<input id="bad-radio" type="radio" name="host-radio" checked />`,
+          `<input id="ok-text" type="text" name="email" />`,
+          `<map name="host-map" id="host-map"><area href="${TRUSTED_ORIGIN}/ok" alt="ok" /></map>`,
+          `<a id="bad-anchor" name="host-anchor" href="${TRUSTED_ORIGIN}/ok">ok</a>`,
+          `<div id="bad-css-anchor" anchor="host-anchor">hi</div>`,
+          `<template id="bad-dsd-v0" shadowroot="open"><span>x</span></template>`,
+        ].join("\n");
+
+        const { container: hjSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          hijackMd,
+        );
+        assertUniversalInvariants(hjSsr, opts, "ssr-host-hijack");
+        expect(hjSsr.querySelector("#bad-radio")?.getAttribute("name")).toBeNull();
+        expect(hjSsr.querySelector("#ok-text")?.getAttribute("name")).toBe("email");
+        expect(hjSsr.querySelector("map")?.getAttribute("name")).toBeNull();
+        expect(hjSsr.querySelector("map")?.getAttribute("id")).toBeNull();
+        expect(hjSsr.querySelector("#bad-anchor")?.getAttribute("name")).toBeNull();
+        expect(hjSsr.querySelector("#bad-anchor")?.getAttribute("href")).toBe(`${TRUSTED_ORIGIN}/ok`);
+        expect(hjSsr.querySelector("#bad-css-anchor")?.getAttribute("anchor")).toBeNull();
+        expect(hjSsr.querySelector("#bad-dsd-v0")?.getAttribute("shadowroot")).toBeNull();
+
+        const { container: hjDom, unmount: unmountHj } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {hijackMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(hjDom, opts, "dom-host-hijack");
+        expect(hjDom.querySelector("#bad-radio")?.getAttribute("name")).toBeNull();
+        expect(hjDom.querySelector("#ok-text")?.getAttribute("name")).toBe("email");
+        expect(hjDom.querySelector("map")?.getAttribute("name")).toBeNull();
+        expect(hjDom.querySelector("map")?.getAttribute("id")).toBeNull();
+        expect(hjDom.querySelector("#bad-anchor")?.getAttribute("name")).toBeNull();
+        expect(hjDom.querySelector("#bad-anchor")?.getAttribute("href")).toBe(`${TRUSTED_ORIGIN}/ok`);
+        expect(hjDom.querySelector("#bad-css-anchor")?.getAttribute("anchor")).toBeNull();
+        expect(hjDom.querySelector("#bad-dsd-v0")?.getAttribute("shadowroot")).toBeNull();
+        unmountHj();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("43. Orphaned table tags, nested <form>, element-scoped multiple/action/formAction/defaultValue/attributeName, <option> complex children & <p><svg><dialog>", () => {
+    it("normalizes orphaned table-internal elements, nested <form>, misplaced props, <option> complex children, and <svg><dialog> inside <p> with zero React console.error calls", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const rawCases = [
+          `<tr align="center"><td>a</td></tr>`,
+          `<td>a</td>`,
+          `<col span="2">`,
+          `<form><math><mi>a</form><form action="${TRUSTED_ORIGIN}/nested" method="post">b</form></mi></math></form>`,
+          `<font multiple>hi</font>`,
+          `<table formaction="${TRUSTED_ORIGIN}/a"><tbody><tr><td>t</td></tr></tbody></table>`,
+          `<dialog action="${TRUSTED_ORIGIN}/a">d</dialog>`,
+          `<select><option><span>a</span></option></select>`,
+          `<svg><dialog>x</dialog></svg>`,
+          `<marquee defaultvalue="b">x</marquee>`,
+          `<textarea attributeName="href">x</textarea>`,
+        ];
+
+        for (const md of rawCases) {
+          const { container: ssrContainer } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(ssrContainer, opts, `ssr-hydrate:${md}`);
+
+          const { container: domContainer, unmount } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(domContainer, opts, `dom-hydrate:${md}`);
+          unmount();
+        }
+
+        // Verify direct HAST orphaned table elements, nested <form>, and <option> complex children
+        const injectEdgeCases = () => (tree: any) => {
+          tree.children.push(
+            {
+              type: "element",
+              tagName: "tr",
+              properties: { align: "center" },
+              children: [
+                {
+                  type: "element",
+                  tagName: "td",
+                  properties: { colSpan: "2", align: "right" },
+                  children: [{ type: "text", value: "orphan-cell" }],
+                },
+              ],
+            },
+            {
+              type: "element",
+              tagName: "col",
+              properties: { span: "2" },
+              children: [],
+            },
+            {
+              type: "element",
+              tagName: "form",
+              properties: { action: `${TRUSTED_ORIGIN}/outer` },
+              children: [
+                {
+                  type: "element",
+                  tagName: "form",
+                  properties: {
+                    action: `${TRUSTED_ORIGIN}/inner`,
+                    method: "post",
+                    noValidate: true,
+                  },
+                  children: [{ type: "text", value: "nested-form-body" }],
+                },
+              ],
+            },
+            {
+              type: "element",
+              tagName: "select",
+              properties: { multiple: "" },
+              children: [
+                {
+                  type: "element",
+                  tagName: "option",
+                  properties: {},
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "span",
+                      properties: {},
+                      children: [{ type: "text", value: "opt-text" }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              type: "element",
+              tagName: "p",
+              properties: {},
+              children: [
+                {
+                  type: "element",
+                  tagName: "svg",
+                  properties: {},
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "dialog",
+                      properties: { action: `${TRUSTED_ORIGIN}/a` },
+                      children: [{ type: "text", value: "svg-dlg" }],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              type: "element",
+              tagName: "font",
+              properties: { multiple: "" },
+              children: [{ type: "text", value: "font-text" }],
+            },
+            {
+              type: "element",
+              tagName: "table",
+              properties: { formAction: `${TRUSTED_ORIGIN}/a` },
+              children: [
+                {
+                  type: "element",
+                  tagName: "tbody",
+                  properties: {},
+                  children: [
+                    {
+                      type: "element",
+                      tagName: "tr",
+                      properties: {},
+                      children: [
+                        {
+                          type: "element",
+                          tagName: "td",
+                          properties: {},
+                          children: [{ type: "text", value: "real-cell" }],
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              type: "element",
+              tagName: "marquee",
+              properties: { defaultValue: "b" },
+              children: [{ type: "text", value: "mq" }],
+            },
+            {
+              type: "element",
+              tagName: "textarea",
+              properties: { attributeName: "href" },
+              children: [{ type: "text", value: "ta" }],
+            },
+          );
+        };
+
+        const { container: hastSsr } = renderToDom(
+          { ...opts, rehypePlugins: [injectEdgeCases] },
+          "ok",
+        );
+        expect(hastSsr.querySelectorAll("form")).toHaveLength(1);
+        expect(hastSsr.querySelector("form form")).toBeNull();
+        expect(hastSsr.querySelector("col")).toBeNull();
+        expect(hastSsr.querySelector("table td")?.textContent).toBe("real-cell");
+        expect(hastSsr.querySelectorAll("td")).toHaveLength(1);
+        expect(hastSsr.querySelector("option")?.textContent).toBe("opt-text");
+        expect(hastSsr.querySelector("option span")).toBeNull();
+        expect(hastSsr.querySelector("svg dialog")).toBeNull();
+        expect(hastSsr.querySelector("font")?.hasAttribute("multiple")).toBe(false);
+        expect(hastSsr.querySelector("select")?.hasAttribute("multiple")).toBe(true);
+        expect(hastSsr.querySelector("table")?.hasAttribute("formaction")).toBe(false);
+        expect(hastSsr.querySelector("marquee")?.hasAttribute("defaultvalue")).toBe(false);
+        expect(hastSsr.querySelector("textarea")?.hasAttribute("attributename")).toBe(false);
+
+        const { container: hastDom, unmount: unmountHast } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[injectEdgeCases]}>
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        expect(hastDom.querySelectorAll("form")).toHaveLength(1);
+        expect(hastDom.querySelector("form form")).toBeNull();
+        expect(hastDom.querySelector("col")).toBeNull();
+        expect(hastDom.querySelectorAll("td")).toHaveLength(1);
+        expect(hastDom.querySelector("option")?.textContent).toBe("opt-text");
+        expect(hastDom.querySelector("option span")).toBeNull();
+        expect(hastDom.querySelector("svg dialog")).toBeNull();
+        expect(hastDom.querySelector("font")?.hasAttribute("multiple")).toBe(false);
+        expect(hastDom.querySelector("select")?.hasAttribute("multiple")).toBe(true);
+        expect(hastDom.querySelector("table")?.hasAttribute("formaction")).toBe(false);
+        expect(hastDom.querySelector("marquee")?.hasAttribute("defaultvalue")).toBe(false);
+        expect(hastDom.querySelector("textarea")?.hasAttribute("attributename")).toBe(false);
+        unmountHast();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+
+    it("uses namespace-safe <g> and <mrow> for tag rewrites inside <svg> and <math> so HTML5 foreign-content breakout cannot promote <svg><title>", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      const originalTitle = document.title;
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const svgCases = [
+          "<svg><tr>x</tr><title>HIJACKED_TITLE</title></svg>",
+          "<svg><form>x</form><title>HIJACKED_TITLE</title></svg>",
+          "<svg><section>x</section><title>HIJACKED_TITLE</title></svg>",
+          "<form><svg><form>x</form><title>HIJACKED_TITLE</title></svg></form>",
+        ];
+
+        for (const md of svgCases) {
+          const { html: ssrHtml, container: ssrContainer } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(ssrContainer, opts, `ssr-svg-ns:${md}`);
+          expect(ssrContainer.querySelector("svg span")).toBeNull();
+          expect(ssrContainer.querySelector("svg div")).toBeNull();
+          expect(ssrContainer.querySelector("svg > g")?.textContent).toBe("x");
+          const ssrTitle = ssrContainer.querySelector("svg > title");
+          expect(ssrTitle?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+          expect(ssrTitle?.textContent).toBe("HIJACKED_TITLE");
+          expect(ssrHtml).toContain("<g>x</g>");
+
+          const { container: domContainer, unmount } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(domContainer, opts, `dom-svg-ns:${md}`);
+          expect(domContainer.querySelector("svg span")).toBeNull();
+          expect(domContainer.querySelector("svg div")).toBeNull();
+          expect(domContainer.querySelector("svg > g")?.textContent).toBe("x");
+          const domTitle = domContainer.querySelector("svg > title");
+          expect(domTitle?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+          expect(domTitle?.textContent).toBe("HIJACKED_TITLE");
+          expect(document.title).toBe(originalTitle);
+          unmount();
+        }
+
+        // MathML rewrites must emit <mrow>, never <span>
+        const mathMd = "<math><tr>x</tr></math>";
+        const { html: mathSsrHtml, container: mathSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          mathMd,
+        );
+        assertUniversalInvariants(mathSsr, opts, "ssr-math-ns");
+        expect(mathSsr.querySelector("math span")).toBeNull();
+        expect(mathSsr.querySelector("math > mrow")?.textContent).toBe("x");
+        expect(mathSsrHtml).toContain("<mrow>x</mrow>");
+
+        const { container: mathDom, unmount: unmountMath } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {mathMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(mathDom, opts, "dom-math-ns");
+        expect(mathDom.querySelector("math span")).toBeNull();
+        expect(mathDom.querySelector("math > mrow")?.textContent).toBe("x");
+        unmountMath();
+
+        expect(errorSpy).not.toHaveBeenCalled();
+      } finally {
+        errorSpy.mockRestore();
+      }
+    });
+  });
+
+  describe("44. Foreign-content form controls, media-only muted, strict nesting, input formaction, foreign HTML props & standard aria-* allowlist", () => {
+    it("renders foreign-content <select>, non-media muted, nested <button>/<li>/<dt>/<dd> in <math>, <tr><form>, orphaned <rp>/<rt>, non-submit <input formaction>, foreign HTML attrs, and invalid custom-element aria-* with zero crashes and zero console.error calls", () => {
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      try {
+        const opts: InvariantOptions = {
+          defaultOrigin: TRUSTED_ORIGIN,
+          allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/`],
+          allowedImagePrefixes: [`${TRUSTED_ORIGIN}/`],
+        };
+
+        const cases = [
+          `<math><select value="v"></select></math>`,
+          `<math><select defaultvalue="v"></select></math>`,
+          `<svg><select value="v"></select></svg>`,
+          `<svg><select defaultvalue="v"></select></svg>`,
+          `<math><input value="v" /><textarea value="v">t</textarea></math>`,
+          `<div muted>text</div>`,
+          `<svg><details><summary>s</summary>y</details></svg>`,
+          `<button><math><mi><button>x</button></mi></math></button>`,
+          `<ul><li><math><mi><li>x</li></mi></math></li></ul>`,
+          `<dl><dt><math><mi><dd>x</dd></mi></math></dt></dl>`,
+          `<table><tbody><tr><form></form><td>x</td></tr></tbody></table>`,
+          `<rp>x</rp>`,
+          `<rt>y</rt>`,
+          `<input formaction="${TRUSTED_ORIGIN}/a">`,
+          `<input type="text" formaction="${TRUSTED_ORIGIN}/a">`,
+          `<svg fetchpriority="high" colspan="2" rowspan="2" http-equiv="refresh"></svg>`,
+          `<x-card aria-l--="bad" aria-label="good">x</x-card>`,
+        ];
+
+        for (const md of cases) {
+          const { container: ssrContainer } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(ssrContainer, opts, `ssr-strict:${md}`);
+
+          const { container: domContainer, unmount } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(domContainer, opts, `dom-strict:${md}`);
+          unmount();
+        }
+
+        // Verify specific attribute/tag outcomes across SSR and client DOM
+        const combinedMd = [
+          `<div muted id="m-div">text</div>`,
+          `<video muted id="m-vid"></video>`,
+          `<input id="i-text" formaction="${TRUSTED_ORIGIN}/a">`,
+          `<input id="i-submit" type="submit" formaction="${TRUSTED_ORIGIN}/ok">`,
+          `<svg id="s-bad" fetchpriority="high" colspan="2"></svg>`,
+          `<x-card id="c-aria" aria-l--="bad" aria-label="good">x</x-card>`,
+          `<ruby>A<rp>(</rp><rt>a</rt><rp>)</rp></ruby>`,
+          `<rp id="orphan-rp">z</rp>`,
+          `<svg><foreignObject><select id="fo-sel" value="a"><option value="a">A</option></select></foreignObject></svg>`,
+          `<table><tbody><tr><form></form><td id="t-cell">x</td></tr></tbody></table>`,
+        ].join("\n");
+
+        const { container: ssr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          combinedMd,
+        );
+        expect(ssr.querySelector("#m-div")?.hasAttribute("muted")).toBe(false);
+        expect(ssr.querySelector("#i-text")?.hasAttribute("formaction")).toBe(false);
+        expect(ssr.querySelector("#i-submit")?.getAttribute("formaction")).toBe(`${TRUSTED_ORIGIN}/ok`);
+        expect(ssr.querySelector("#s-bad")?.hasAttribute("fetchpriority")).toBe(false);
+        expect(ssr.querySelector("#s-bad")?.hasAttribute("colspan")).toBe(false);
+        expect(ssr.querySelector("#c-aria")?.hasAttribute("aria-l--")).toBe(false);
+        expect(ssr.querySelector("#c-aria")?.getAttribute("aria-label")).toBe("good");
+        expect(ssr.querySelector("ruby rp")?.textContent).toBe("(");
+        expect(ssr.querySelector("#orphan-rp")?.tagName.toLowerCase()).toBe("span");
+        expect(ssr.querySelector("#fo-sel")?.tagName.toLowerCase()).toBe("select");
+        expect(ssr.querySelector("tr form")).toBeNull();
+        expect(ssr.querySelector("#t-cell")?.textContent).toBe("x");
+
+        const { container: dom, unmount: unmountCombined } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {combinedMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(dom.querySelector("#m-div")?.hasAttribute("muted")).toBe(false);
+        expect((dom.querySelector("#m-vid") as HTMLVideoElement | null)?.muted).toBe(true);
+        expect(dom.querySelector("#i-text")?.hasAttribute("formaction")).toBe(false);
+        expect(dom.querySelector("#i-submit")?.getAttribute("formaction")).toBe(`${TRUSTED_ORIGIN}/ok`);
+        expect(dom.querySelector("#s-bad")?.hasAttribute("fetchpriority")).toBe(false);
+        expect(dom.querySelector("#s-bad")?.hasAttribute("colspan")).toBe(false);
+        expect(dom.querySelector("#c-aria")?.hasAttribute("aria-l--")).toBe(false);
+        expect(dom.querySelector("#c-aria")?.getAttribute("aria-label")).toBe("good");
+        expect(dom.querySelector("ruby rp")?.textContent).toBe("(");
+        expect(dom.querySelector("#orphan-rp")?.tagName.toLowerCase()).toBe("span");
+        expect(dom.querySelector("#fo-sel")?.tagName.toLowerCase()).toBe("select");
+        expect(dom.querySelector("tr form")).toBeNull();
+        expect(dom.querySelector("#t-cell")?.textContent).toBe("x");
+        unmountCombined();
+
+        // <style> containing literal <style or </style must clear children in both raw HTML and direct HAST
+        const nestedStyleMd = `<style>.a{color:red}<style>.b{color:blue}</style>`;
+        const { container: styleSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          nestedStyleMd,
+        );
+        const ssrStyleEl = styleSsr.querySelector("style");
+        expect(ssrStyleEl).not.toBeNull();
+        expect(ssrStyleEl?.textContent).toBe("");
+
+        const { container: styleDom, unmount: unmountStyle } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {nestedStyleMd}
+          </HardenedReactMarkdown>,
+        );
+        const domStyleEl = styleDom.querySelector("style");
+        expect(domStyleEl).not.toBeNull();
+        expect(domStyleEl?.textContent).toBe("");
+        unmountStyle();
+
+        const injectNestedStyleHast = () => (tree: any) => {
+          tree.children.push({
+            type: "element",
+            tagName: "style",
+            properties: {},
+            children: [
+              { type: "text", value: ".a{color:red}<style>.b{color:blue}" },
+            ],
+          });
+        };
+        const { container: hastStyleSsr } = renderToDom(
+          { ...opts, rehypePlugins: [injectNestedStyleHast] },
+          "ok",
+        );
+        expect(hastStyleSsr.querySelector("style")?.textContent).toBe("");
+
+        const { container: hastStyleDom, unmount: unmountHastStyle } = render(
+          <HardenedReactMarkdown
+            {...opts}
+            rehypePlugins={[injectNestedStyleHast]}
+          >
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        expect(hastStyleDom.querySelector("style")?.textContent).toBe("");
+        unmountHastStyle();
+
+        // Foreign-namespace <video>/<audio muted> and standard-element invalid aria-* / ARIA reflection props
+        const foreignAndAriaMd = [
+          `<svg><video id="svg-vid" muted></video></svg>`,
+          `<math><audio id="math-aud" muted></audio></math>`,
+          `<table id="aria-tbl" aria-l--="bad" aria-label="data"><tbody><tr><td>1</td></tr></tbody></table>`,
+          `<div id="aria-div-raw" ariaActiveDescendantElement="x">hi</div>`,
+        ].join("\n");
+
+        const { container: faSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          foreignAndAriaMd,
+        );
+        expect(faSsr.querySelector("#svg-vid")?.hasAttribute("muted")).toBe(false);
+        expect(faSsr.querySelector("#math-aud")?.hasAttribute("muted")).toBe(false);
+        expect(faSsr.querySelector("#aria-tbl")?.hasAttribute("aria-l--")).toBe(false);
+        expect(faSsr.querySelector("#aria-tbl")?.getAttribute("aria-label")).toBe("data");
+        expect(faSsr.querySelector("#aria-div-raw")?.hasAttribute("ariaactivedescendantelement")).toBe(false);
+
+        const { container: faDom, unmount: unmountFa } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {foreignAndAriaMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(faDom.querySelector("#svg-vid")?.hasAttribute("muted")).toBe(false);
+        expect(faDom.querySelector("#math-aud")?.hasAttribute("muted")).toBe(false);
+        expect(faDom.querySelector("#aria-tbl")?.hasAttribute("aria-l--")).toBe(false);
+        expect(faDom.querySelector("#aria-tbl")?.getAttribute("aria-label")).toBe("data");
+        expect(faDom.querySelector("#aria-div-raw")?.hasAttribute("ariaactivedescendantelement")).toBe(false);
+        unmountFa();
+
+        const injectStdAriaReflection = () => (tree: any) => {
+          tree.children.push({
+            type: "element",
+            tagName: "div",
+            properties: {
+              id: "aria-div-hast",
+              ariaActiveDescendantElement: "x",
+              ariaLabel: "ok-div",
+            },
+            children: [{ type: "text", value: "hi" }],
+          });
+        };
+        const { html: stdAriaSsrHtml, container: stdAriaSsr } = renderToDom(
+          { ...opts, rehypePlugins: [injectStdAriaReflection] },
+          "ok",
+        );
+        expect(stdAriaSsrHtml.toLowerCase()).not.toContain("ariaactivedescendantelement");
+        expect(stdAriaSsr.querySelector("#aria-div-hast")?.getAttribute("aria-label")).toBe("ok-div");
+
+        const { container: stdAriaDom, unmount: unmountStdAria } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[injectStdAriaReflection]}>
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        expect(stdAriaDom.innerHTML.toLowerCase()).not.toContain("ariaactivedescendantelement");
+        expect(stdAriaDom.querySelector("#aria-div-hast")?.getAttribute("aria-label")).toBe("ok-div");
+        unmountStdAria();
+
+        // Normalize \r\n? -> \n in HAST text nodes and <textarea> defaultValue so React 19 SSR leading-newline handling matches HTML5 parsing
+        const crMd = `<pre>&#13;hello</pre><textarea>&#13;hello</textarea>`;
+        const { html: crSsrHtml, container: crSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          crMd,
+        );
+        expect(crSsrHtml).not.toContain("\r");
+        expect(crSsr.querySelector("pre")?.textContent).toBe("\nhello");
+        expect(crSsr.querySelector("textarea")?.textContent).toBe("\nhello");
+
+        const { container: crDom, unmount: unmountCr } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {crMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(crDom.querySelector("pre")?.textContent).toBe("\nhello");
+        expect((crDom.querySelector("textarea") as HTMLTextAreaElement | null)?.value).toBe("\nhello");
+        unmountCr();
+
+        const injectCrTextareaHast = () => (tree: any) => {
+          tree.children.push({
+            type: "element",
+            tagName: "textarea",
+            properties: { id: "cr-ta-hast", defaultValue: "\r\nhello\rworld" },
+            children: [],
+          });
+        };
+        const { html: crHastHtml } = renderToDom(
+          { ...opts, rehypePlugins: [injectCrTextareaHast] },
+          "ok",
+        );
+        expect(crHastHtml).not.toContain("\r");
+
+        const { container: crHastDom, unmount: unmountCrHast } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[injectCrTextareaHast]}>
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        expect(
+          (crHastDom.querySelector("#cr-ta-hast") as HTMLTextAreaElement | null)?.value,
+        ).toBe("\nhello\nworld");
+        unmountCrHast();
+
+        // Strip srcset / sizes outside HTML <img> / <source> while preserving them on HTML <img>
+        const srcsetMd = [
+          `<svg id="svg-srcset" srcset="${TRUSTED_ORIGIN}/a.png 320w" sizes="100vw"></svg>`,
+          `<img id="img-srcset" src="${TRUSTED_ORIGIN}/a.png" srcset="${TRUSTED_ORIGIN}/a.png 320w" sizes="100vw" alt="ok" />`,
+        ].join("\n");
+        const { container: ssSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          srcsetMd,
+        );
+        expect(ssSsr.querySelector("#svg-srcset")?.hasAttribute("srcset")).toBe(false);
+        expect(ssSsr.querySelector("#svg-srcset")?.hasAttribute("sizes")).toBe(false);
+        expect(ssSsr.querySelector("#img-srcset")?.getAttribute("srcset")).toBe(`${TRUSTED_ORIGIN}/a.png 320w`);
+        expect(ssSsr.querySelector("#img-srcset")?.getAttribute("sizes")).toBe("100vw");
+
+        const { container: ssDom, unmount: unmountSs } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {srcsetMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(ssDom.querySelector("#svg-srcset")?.hasAttribute("srcset")).toBe(false);
+        expect(ssDom.querySelector("#svg-srcset")?.hasAttribute("sizes")).toBe(false);
+        expect(ssDom.querySelector("#img-srcset")?.getAttribute("srcset")).toBe(`${TRUSTED_ORIGIN}/a.png 320w`);
+        expect(ssDom.querySelector("#img-srcset")?.getAttribute("sizes")).toBe("100vw");
+        unmountSs();
+
+        // Multi-child <pre>/<listing> starting with a leading-newline text node wraps children[0] in <span>
+        const preCases = [
+          "<pre>\n\n<span>A</span></pre>",
+          "<pre>&#13;<div>A</div></pre>",
+          "<listing>&#13;<span>B</span></listing>",
+          '<div><math><annotation-xml encoding="text/html"><pre>&#13;<span>m</span></pre></annotation-xml></math></div>',
+          '<div><svg><desc><pre>&#13;<span>m</span></pre></desc></svg></div>',
+          '<div><math><annotation-xml><svg><desc><pre>&#13;<span>4hop</span></pre></desc></svg></annotation-xml></math></div>',
+        ];
+        for (const md of preCases) {
+          const { html: preSsrHtml, container: preSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          expect(preSsrHtml).not.toMatch(/<(?:pre|listing)>\r?\n/);
+          expect(preSsrHtml).toMatch(/<(?:pre|listing)><span>\n<\/span>/);
+          expect(preSsr.querySelector("pre, listing")?.firstElementChild?.tagName.toLowerCase()).toBe("span");
+
+          const { container: preDom, unmount: unmountPre } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          expect(preDom.querySelector("pre, listing")?.firstElementChild?.tagName.toLowerCase()).toBe("span");
+          unmountPre();
+        }
+
+        // Foreign HTML camelCase attrs, reserved aria attr, imagesrcset/imagesizes, and standalone HTML <foreignObject>
+        const foreignCamelCases = [
+          `<svg id="svg-camel" autocomplete="x" hreflang="en" imagesrcset="${TRUSTED_ORIGIN}/a.png 1x" imagesizes="100vw" spellcheck="true"></svg>`,
+          `<math id="math-camel" maxlength="5"><mi>x</mi></math>`,
+          `<div id="div-aria" aria="x">hi</div>`,
+          `<foreignObject><svg><summary>x</summary></svg></foreignObject>`,
+        ];
+        for (const md of foreignCamelCases) {
+          const { container: fcSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(fcSsr, opts, `ssr-fc:${md}`);
+          expect(fcSsr.querySelector("#svg-camel")?.hasAttribute("autocomplete")).toBeFalsy();
+          expect(fcSsr.querySelector("#svg-camel")?.hasAttribute("hreflang")).toBeFalsy();
+          expect(fcSsr.querySelector("#svg-camel")?.hasAttribute("imagesrcset")).toBeFalsy();
+          expect(fcSsr.querySelector("#svg-camel")?.hasAttribute("imagesizes")).toBeFalsy();
+          expect(fcSsr.querySelector("#svg-camel")?.hasAttribute("spellcheck")).toBeFalsy();
+          expect(fcSsr.querySelector("#math-camel")?.hasAttribute("maxlength")).toBeFalsy();
+          expect(fcSsr.querySelector("#div-aria")?.hasAttribute("aria")).toBeFalsy();
+          expect(fcSsr.querySelector("svg summary")).toBeNull();
+
+          const { container: fcDom, unmount: unmountFc } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(fcDom, opts, `dom-fc:${md}`);
+          expect(fcDom.querySelector("#svg-camel")?.hasAttribute("autocomplete")).toBeFalsy();
+          expect(fcDom.querySelector("#svg-camel")?.hasAttribute("hreflang")).toBeFalsy();
+          expect(fcDom.querySelector("#svg-camel")?.hasAttribute("imagesrcset")).toBeFalsy();
+          expect(fcDom.querySelector("#svg-camel")?.hasAttribute("imagesizes")).toBeFalsy();
+          expect(fcDom.querySelector("#svg-camel")?.hasAttribute("spellcheck")).toBeFalsy();
+          expect(fcDom.querySelector("#math-camel")?.hasAttribute("maxlength")).toBeFalsy();
+          expect(fcDom.querySelector("#div-aria")?.hasAttribute("aria")).toBeFalsy();
+          expect(fcDom.querySelector("svg summary")).toBeNull();
+          unmountFc();
+        }
+
+        // Preserve insideForm across <svg><foreignObject> and strip exclusive-accordion name on <details>
+        const formFoAndDetailsMd = [
+          `<form><svg><foreignObject><input id="fo-clobber" name="nodeName" value="a"></foreignObject></svg></form>`,
+          `<details id="det-acc" name="host-accordion" open><summary>x</summary></details>`,
+        ].join("\n");
+
+        const { container: fdSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          formFoAndDetailsMd,
+        );
+        assertUniversalInvariants(fdSsr, opts, "ssr-fo-form-and-details");
+        expect(fdSsr.querySelector("#fo-clobber")?.getAttribute("name")).toBeNull();
+        expect(fdSsr.querySelector("#det-acc")?.getAttribute("name")).toBeNull();
+        expect(fdSsr.querySelector("#det-acc")?.hasAttribute("open")).toBe(true);
+        expect(fdSsr.querySelector("#det-acc > summary")?.textContent).toBe("x");
+
+        const { container: fdDom, unmount: unmountFd } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {formFoAndDetailsMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(fdDom, opts, "dom-fo-form-and-details");
+        expect(fdDom.querySelector("#fo-clobber")?.getAttribute("name")).toBeNull();
+        expect(fdDom.querySelector("#det-acc")?.getAttribute("name")).toBeNull();
+        expect(fdDom.querySelector("#det-acc")?.hasAttribute("open")).toBe(true);
+        expect(fdDom.querySelector("#det-acc > summary")?.textContent).toBe("x");
+        unmountFd();
+
+        // <svg><foreignObject> inside MathML HTML integration point enters SVG namespace and preserves <foreignObject>
+        const mathSvgFoMd =
+          '<div><math><annotation-xml encoding="text/html"><div><svg><foreignObject><div>A</div></foreignObject></svg></div></annotation-xml></math></div>';
+        const { html: msfSsrHtml, container: msfSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          mathSvgFoMd,
+        );
+        assertUniversalInvariants(msfSsr, opts, "ssr-math-svg-fo");
+        expect(msfSsrHtml).toContain("<foreignObject>");
+        const ssrFo = msfSsr.querySelector("svg")?.firstElementChild;
+        expect(ssrFo?.localName).toBe("foreignObject");
+        expect(ssrFo?.namespaceURI).toBe("http://www.w3.org/2000/svg");
+        expect(msfSsr.querySelector("svg > mrow")).toBeNull();
+        expect(ssrFo?.firstElementChild?.textContent).toBe("A");
+
+        const { container: msfDom, unmount: unmountMsf } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {mathSvgFoMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(msfDom, opts, "dom-math-svg-fo");
+        const domFo = msfDom.querySelector("svg")?.firstElementChild;
+        expect(domFo?.localName).toBe("foreignObject");
+        expect(msfDom.querySelector("svg > mrow")).toBeNull();
+        expect(domFo?.firstElementChild?.textContent).toBe("A");
+        unmountMsf();
+
+        // Block descendants inside HTML <p> (e.g., <form> inside <audio> after orphaned <thead> rewrite)
+        const htmlBlockInPMd = "<thead><audio>\n\na<form></form>b</audio></thead>";
+        const { container: hbpSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          htmlBlockInPMd,
+        );
+        assertUniversalInvariants(hbpSsr, opts, "ssr-html-block-in-p");
+        expect(hbpSsr.querySelector("p form")).toBeNull();
+
+        const { container: hbpDom, unmount: unmountHbp } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {htmlBlockInPMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(hbpDom, opts, "dom-html-block-in-p");
+        expect(hbpDom.querySelector("p form")).toBeNull();
+        unmountHbp();
+
+        // @import defense-in-depth in <style> and inline style
+        const atImportMd = `<style>@a"; @import 'https://disallowed.example/p1.css'; "</style><div id="at-imp-div" style='content: "@import url(https://disallowed.example/p2.css)"'>x</div>`;
+        const { html: aiSsrHtml, container: aiSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          atImportMd,
+        );
+        expect(aiSsrHtml.toLowerCase()).not.toContain("@import");
+        expect(aiSsrHtml.toLowerCase()).not.toContain("disallowed.example");
+        expect(aiSsr.querySelector("style")?.textContent).toBe("");
+        expect(aiSsr.querySelector("#at-imp-div")?.getAttribute("style")).toBeNull();
+
+        const { container: aiDom, unmount: unmountAi } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {atImportMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(aiDom.innerHTML.toLowerCase()).not.toContain("@import");
+        expect(aiDom.innerHTML.toLowerCase()).not.toContain("disallowed.example");
+        expect(aiDom.querySelector("style")?.textContent).toBe("");
+        expect(aiDom.querySelector("#at-imp-div")?.getAttribute("style")).toBeNull();
+        unmountAi();
+
+        // Unconditional nested <li> rewrite while preserving valid nested <ul><li><ul><li>
+        const nestedLiMd = `<ul><li><del>x<li>y</li><table></table></del></li></ul>`;
+        const { container: nliSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          nestedLiMd,
+        );
+        assertUniversalInvariants(nliSsr, opts, "ssr-nested-li");
+        expect(nliSsr.querySelector("li li")).toBeNull();
+
+        const { container: nliDom, unmount: unmountNli } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {nestedLiMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(nliDom, opts, "dom-nested-li");
+        expect(nliDom.querySelector("li li")).toBeNull();
+        unmountNli();
+
+        // Direct HAST nested <li> inside <li> (as produced by GFM strikethrough + table)
+        const injectNestedLi = () => (tree: any) => {
+          tree.children.push({
+            type: "element",
+            tagName: "ul",
+            properties: { id: "bad-ul" },
+            children: [
+              {
+                type: "element",
+                tagName: "li",
+                properties: {},
+                children: [
+                  {
+                    type: "element",
+                    tagName: "del",
+                    properties: {},
+                    children: [
+                      { type: "text", value: "x" },
+                      {
+                        type: "element",
+                        tagName: "li",
+                        properties: {},
+                        children: [{ type: "text", value: "y" }],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          });
+        };
+        const { container: hastNliSsr } = renderToDom(
+          { ...opts, rehypePlugins: [injectNestedLi] },
+          "ok",
+        );
+        expect(hastNliSsr.querySelector("#bad-ul li li")).toBeNull();
+        expect(hastNliSsr.querySelector("#bad-ul li span")?.textContent).toBe("y");
+
+        const { container: hastNliDom, unmount: unmountHastNli } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[injectNestedLi]}>
+            {"ok"}
+          </HardenedReactMarkdown>,
+        );
+        expect(hastNliDom.querySelector("#bad-ul li li")).toBeNull();
+        expect(hastNliDom.querySelector("#bad-ul li span")?.textContent).toBe("y");
+        unmountHastNli();
+
+        // Valid nested <ul><li>a<ul><li>b</li></ul></li></ul> keeps both <li> elements intact
+        const validNestedUlMd = `<ul><li>a<ul><li>b</li></ul></li></ul>`;
+        const { container: validUlSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          validNestedUlMd,
+        );
+        expect(validUlSsr.querySelectorAll("li")).toHaveLength(2);
+
+        const { container: validUlDom, unmount: unmountValidUl } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {validNestedUlMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(validUlDom.querySelectorAll("li")).toHaveLength(2);
+        unmountValidUl();
+
+        // Form controls & media attrs inside <math>...<svg><foreignObject> (React DOM keeps MATH_NAMESPACE across <foreignObject>)
+        const mathFoControls = [
+          `<math><mi><svg><foreignObject><select value="v"></select></foreignObject></svg></mi></math>`,
+          `<math><annotation-xml encoding="text/html"><svg><foreignObject><select defaultValue="v"></select><input value="x" /><textarea value="y"></textarea><video muted></video><img src="${TRUSTED_ORIGIN}/a.png" srcset="${TRUSTED_ORIGIN}/a.png 1x" sizes="100vw" alt="a" /></foreignObject></svg></annotation-xml></math>`,
+        ];
+        for (const md of mathFoControls) {
+          const { container: mfcSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(mfcSsr, opts, `ssr-math-fo-ctrl:${md}`);
+          expect(mfcSsr.querySelector("select")).toBeNull();
+          expect(mfcSsr.querySelector("input")).toBeNull();
+          expect(mfcSsr.querySelector("textarea")).toBeNull();
+          expect(mfcSsr.querySelector("video")?.hasAttribute("muted")).toBeFalsy();
+          expect(mfcSsr.querySelector("img")?.hasAttribute("srcset")).toBeFalsy();
+          expect(mfcSsr.querySelector("img")?.hasAttribute("sizes")).toBeFalsy();
+
+          const { container: mfcDom, unmount: unmountMfc } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(mfcDom, opts, `dom-math-fo-ctrl:${md}`);
+          expect(mfcDom.querySelector("select")).toBeNull();
+          expect(mfcDom.querySelector("input")).toBeNull();
+          expect(mfcDom.querySelector("textarea")).toBeNull();
+          expect(mfcDom.querySelector("video")?.hasAttribute("muted")).toBeFalsy();
+          expect(mfcDom.querySelector("img")?.hasAttribute("srcset")).toBeFalsy();
+          expect(mfcDom.querySelector("img")?.hasAttribute("sizes")).toBeFalsy();
+          unmountMfc();
+        }
+
+        // Math-ancestor foreign HTML attrs (<audio hreflang>) and <listing> inside <p><math>
+        const mathAttrAndListingCases = [
+          `<math><mi><svg><foreignObject><audio id="m-aud-hl" hreflang="en">x</audio></foreignObject></svg></mi></math>`,
+          `<math><mtext><listing>x</listing></mtext></math>`,
+        ];
+        for (const md of mathAttrAndListingCases) {
+          const { container: malSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(malSsr, opts, `ssr-mal:${md}`);
+          expect(malSsr.querySelector("#m-aud-hl")?.hasAttribute("hreflang")).toBeFalsy();
+          expect(malSsr.querySelector("p listing")).toBeNull();
+
+          const { container: malDom, unmount: unmountMal } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(malDom, opts, `dom-mal:${md}`);
+          expect(malDom.querySelector("#m-aud-hl")?.hasAttribute("hreflang")).toBeFalsy();
+          expect(malDom.querySelector("p listing")).toBeNull();
+          unmountMal();
+        }
+
+        // <math> directly inside <svg> stays in SVG namespace per HTML5 §13.2.6.5
+        const svgMathMd = `<svg><math><annotation-xml encoding="text/html"><a href="https://disallowed.example/x">x</a></annotation-xml></math></svg>`;
+        const { html: smSsrHtml, container: smSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          svgMathMd,
+        );
+        assertUniversalInvariants(smSsr, opts, "ssr-svg-math");
+        expect(smSsrHtml).toContain("<g");
+        expect(smSsr.querySelector("svg span")).toBeNull();
+        expect(smSsr.querySelector("svg g")).not.toBeNull();
+
+        const { container: smDom, unmount: unmountSm } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {svgMathMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(smDom, opts, "dom-svg-math");
+        expect(smDom.querySelector("svg span")).toBeNull();
+        expect(smDom.querySelector("svg g")).not.toBeNull();
+        unmountSm();
+
+        // Strip arbitrary on* attributes (on-xml, on1, xml:onfoo) so React 19 never logs unknown event handler errors
+        const onAttrMd = `<div id="on-div" on-xml="1" on1="2">x</div>`;
+        const { container: onSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          onAttrMd,
+        );
+        assertUniversalInvariants(onSsr, opts, "ssr-on-attrs");
+        expect(onSsr.querySelector("#on-div")?.hasAttribute("on-xml")).toBe(false);
+        expect(onSsr.querySelector("#on-div")?.hasAttribute("on1")).toBe(false);
+
+        const { container: onDom, unmount: unmountOn } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {onAttrMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(onDom, opts, "dom-on-attrs");
+        expect(onDom.querySelector("#on-div")?.hasAttribute("on-xml")).toBe(false);
+        expect(onDom.querySelector("#on-div")?.hasAttribute("on1")).toBe(false);
+        unmountOn();
+
+        // Nested <li> inside <svg><foreignObject> keeps insideLi active (matching React 19 validateDOMNesting)
+        const foNestedLiMd = `<ul><li><svg><foreignObject><li>x</li></foreignObject></svg></li></ul>`;
+        const { container: fnlSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          foNestedLiMd,
+        );
+        assertUniversalInvariants(fnlSsr, opts, "ssr-fo-nested-li");
+        expect(fnlSsr.querySelector("li li")).toBeNull();
+
+        const { container: fnlDom, unmount: unmountFnl } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {foNestedLiMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(fnlDom, opts, "dom-fo-nested-li");
+        expect(fnlDom.querySelector("li li")).toBeNull();
+        unmountFnl();
+
+        // HTML5 §13.2.6.5 foreign-content breakout tags (including rehype-raw/hastscript selector artifacts like <svg><s#>)
+        const foreignBreakoutCases = [
+          "<link><svg><s#>",
+          "<link><svg><div.x>",
+          "<link><svg><img#>",
+          "<link><math><p#>",
+          '<svg><font color="red" face="Arial" size="3">x</font></svg>',
+        ];
+        for (const md of foreignBreakoutCases) {
+          const { container: fbSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(fbSsr, opts, `ssr-foreign-breakout:${md}`);
+          expect(fbSsr.querySelector("svg > s, svg > div, svg > img, svg > font")).toBeNull();
+          expect(fbSsr.querySelector("math > p")).toBeNull();
+
+          const { container: fbDom, unmount: unmountFb } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(fbDom, opts, `dom-foreign-breakout:${md}`);
+          expect(fbDom.querySelector("svg > s, svg > div, svg > img, svg > font")).toBeNull();
+          expect(fbDom.querySelector("math > p")).toBeNull();
+          unmountFb();
+        }
+
+        // Valid HTML integration points inside <svg>/<math> still preserve HTML elements
+        const validIntegrationMd =
+          '<div><svg><foreignObject><div id="fo-ok">fo</div></foreignObject><desc><div id="desc-ok">d</div></desc></svg><math><mi><s id="mi-s">s</s></mi></math></div>';
+        const { container: viSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          validIntegrationMd,
+        );
+        expect(viSsr.querySelector("#fo-ok")?.tagName.toLowerCase()).toBe("div");
+        expect(viSsr.querySelector("#desc-ok")?.tagName.toLowerCase()).toBe("div");
+        expect(viSsr.querySelector("#mi-s")?.tagName.toLowerCase()).toBe("s");
+
+        const { container: viDom, unmount: unmountVi } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {validIntegrationMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(viDom.querySelector("#fo-ok")?.tagName.toLowerCase()).toBe("div");
+        expect(viDom.querySelector("#desc-ok")?.tagName.toLowerCase()).toBe("div");
+        expect(viDom.querySelector("#mi-s")?.tagName.toLowerCase()).toBe("s");
+        unmountVi();
+
+        // Reset insideTable on td/th/caption/svg/math and strip whitespace text nodes inside <colgroup>
+        const tableNestAndColgroupCases = [
+          "<table><tbody><tr><th><svg><tr><td>x</td></tr></svg></th></tr></tbody></table>",
+          "<table><colgroup> <col></colgroup><tbody><tr><td>y</td></tr></tbody></table>",
+        ];
+        for (const md of tableNestAndColgroupCases) {
+          const { container: tcSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(tcSsr, opts, `ssr-table-cg:${md}`);
+          expect(tcSsr.querySelector("svg tr, svg td")).toBeNull();
+
+          const { container: tcDom, unmount: unmountTc } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(tcDom, opts, `dom-table-cg:${md}`);
+          expect(tcDom.querySelector("svg tr, svg td")).toBeNull();
+          unmountTc();
+        }
+
+        // Rewrite nested <table> inside foreign HTML integration points within an outer <table> so outer <tbody><tr><td> survives browser HTML5 tree-building
+        const outerTableForeignTableCases = [
+          "<table><caption><svg><foreignObject><table><tbody><tr><td>x</td></tr></tbody></table></foreignObject></svg></caption><tbody><tr><td>z</td></tr></tbody></table>",
+          '<table><tbody><tr><th><math><annotation-xml encoding="text/html"><table><tbody></tbody></table></annotation-xml></math></th></tr></tbody><tbody><tr><td>z</td></tr></tbody></table>',
+          "<table><tbody><tr><td><svg><foreignObject><table><tbody></tbody></table></foreignObject></svg></td></tr></tbody><tbody><tr><td>z</td></tr></tbody></table>",
+        ];
+        for (const md of outerTableForeignTableCases) {
+          const { container: cftSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(cftSsr, opts, `ssr-outer-foreign-table:${md}`);
+          expect(cftSsr.querySelectorAll("table")).toHaveLength(1);
+          const ssrCells = Array.from(cftSsr.querySelectorAll("table > tbody > tr > td"));
+          expect(ssrCells.some((cell) => cell.textContent === "z")).toBe(true);
+
+          const { container: cftDom, unmount: unmountCft } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(cftDom, opts, `dom-outer-foreign-table:${md}`);
+          expect(cftDom.querySelectorAll("table")).toHaveLength(1);
+          const domCells = Array.from(cftDom.querySelectorAll("table > tbody > tr > td"));
+          expect(domCells.some((cell) => cell.textContent === "z")).toBe(true);
+          unmountCft();
+        }
+
+        // Normal nested HTML <table> and standalone <svg><foreignObject><table> stay intact
+        const validNestedTableMd =
+          "<table><tbody><tr><td><table><tbody><tr><td>inner</td></tr></tbody></table></td></tr></tbody></table><svg><foreignObject><table><tbody><tr><td>fo-tbl</td></tr></tbody></table></foreignObject></svg>";
+        const { container: vntSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          validNestedTableMd,
+        );
+        expect(vntSsr.querySelectorAll("table")).toHaveLength(3);
+
+        const { container: vntDom, unmount: unmountVnt } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {validNestedTableMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(vntDom.querySelectorAll("table")).toHaveLength(3);
+        unmountVnt();
+
+        // Keep insideForm active across <template> so React 19 validateDOMNesting never sees <form> inside <form>
+        const formTplFormMd = "<form><template><form></form></template></form>";
+        const { html: ftfSsrHtml, container: ftfSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          formTplFormMd,
+        );
+        assertUniversalInvariants(ftfSsr, opts, "ssr-form-tpl-form");
+        expect(ftfSsrHtml.toLowerCase()).not.toContain("<template><form");
+
+        const { container: ftfDom, unmount: unmountFtf } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {formTplFormMd}
+          </HardenedReactMarkdown>,
+        );
+        assertUniversalInvariants(ftfDom, opts, "dom-form-tpl-form");
+        expect(ftfDom.querySelectorAll("form")).toHaveLength(1);
+        unmountFtf();
+
+        // Complete HTML5 <p>-closing coverage: dt, dd, li inside <p> (e.g., via rehype-raw/hastscript <p#>)
+        const pListItemCases = [
+          "<link><p#><dt>k</dt>",
+          "<link><p#><dd>v</dd>",
+          "<link><p#><li>x</li>",
+        ];
+        for (const md of pListItemCases) {
+          const { container: pliSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(pliSsr, opts, `ssr-p-list:${md}`);
+          expect(pliSsr.querySelector("p dt, p dd, p li")).toBeNull();
+
+          const { container: pliDom, unmount: unmountPli } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(pliDom, opts, `dom-p-list:${md}`);
+          expect(pliDom.querySelector("p dt, p dd, p li")).toBeNull();
+          unmountPli();
+        }
+
+        // Enforce HTML5 table structural content model and <select>/<optgroup> auto-close guards
+        const tableContentModelCases = [
+          "<link><table#><div>x</div>",
+          "<link><table#>text",
+          "<link><table#><tr#><td#>x",
+          "<link><table#><tbody#><div>x</div>",
+          "<link><table#><tr#><div>x</div>",
+          "<link><table#><colgroup#><div>x</div>",
+        ];
+        for (const md of tableContentModelCases) {
+          const { container: tcmSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(tcmSsr, opts, `ssr-table-cm:${md}`);
+          expect(tcmSsr.querySelector("table > div, tbody > div, tr > div, colgroup > div")).toBeNull();
+          expect(tcmSsr.querySelector("table > tr")).toBeNull();
+
+          const { container: tcmDom, unmount: unmountTcm } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(tcmDom, opts, `dom-table-cm:${md}`);
+          expect(tcmDom.querySelector("table > div, tbody > div, tr > div, colgroup > div")).toBeNull();
+          expect(tcmDom.querySelector("table > tr")).toBeNull();
+          unmountTcm();
+        }
+        // Direct <tr> under <table> is wrapped into <tbody><tr><td>x</td></tr></tbody>
+        const { container: trWrapSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          "<link><table#><tr#><td#>x",
+        );
+        expect(trWrapSsr.querySelector("table > tbody > tr > td")?.textContent).toBe("x");
+
+        const selectContentModelCases = [
+          "<link><select#><select><option>a</option></select>",
+          "<link><select#><input>",
+          "<link><select#><optgroup#><optgroup><option>a</option>",
+        ];
+        for (const md of selectContentModelCases) {
+          const { container: scmSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(scmSsr, opts, `ssr-select-cm:${md}`);
+          expect(scmSsr.querySelector("select select, select input, select textarea, select keygen, optgroup optgroup")).toBeNull();
+
+          const { container: scmDom, unmount: unmountScm } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(scmDom, opts, `dom-select-cm:${md}`);
+          expect(scmDom.querySelector("select select, select input, select textarea, select keygen, optgroup optgroup")).toBeNull();
+          unmountScm();
+        }
+
+        // Valid <select><optgroup><option> remains intact
+        const validSelectMd =
+          '<select><option>a</option><optgroup label="g"><option>b</option></optgroup></select>';
+        const { container: vsDom, unmount: unmountVs } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {validSelectMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(vsDom.querySelectorAll("select option")).toHaveLength(2);
+        expect(vsDom.querySelectorAll("select > optgroup")).toHaveLength(1);
+        unmountVs();
+
+        // Rewrite nested ruby annotations and nested headings while keeping valid ruby/rtc intact
+        const rubyAndHeadingCases = [
+          "<link><ruby#><rt><rp>x</rp></rt>",
+          "<link><ruby#><rp><rt>x</rt></rp>",
+          "<link><ruby#><rt><rt>x</rt></rt>",
+          "<link><ruby#><rb><rt>x</rt></rb>",
+          "<link><ruby#><rtc><rb>x</rb></rtc>",
+          "<link><h1#><h2>x</h2>",
+        ];
+        const forbiddenRubyHeadingSel =
+          "rt rp, rt rt, rt rb, rt rtc, rp rt, rp rp, rb rt, rb rp, rb rb, rb rtc, rtc rb, rtc rtc, h1 h2, h1 h1, h2 h1";
+        for (const md of rubyAndHeadingCases) {
+          const { container: rhSsr } = renderToDom(
+            { ...opts, rehypePlugins: [rehypeRaw] },
+            md,
+          );
+          assertUniversalInvariants(rhSsr, opts, `ssr-ruby-heading:${md}`);
+          expect(rhSsr.querySelector(forbiddenRubyHeadingSel)).toBeNull();
+          expect(rhSsr.textContent).toContain("x");
+
+          const { container: rhDom, unmount: unmountRh } = render(
+            <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+              {md}
+            </HardenedReactMarkdown>,
+          );
+          assertUniversalInvariants(rhDom, opts, `dom-ruby-heading:${md}`);
+          expect(rhDom.querySelector(forbiddenRubyHeadingSel)).toBeNull();
+          expect(rhDom.textContent).toContain("x");
+          unmountRh();
+        }
+
+        // Valid <ruby>漢<rp>(</rp><rt>kan</rt><rp>)</rp></ruby> and <ruby><rtc><rt>x</rt></rtc></ruby> stay intact
+        const validRubyMd =
+          "<ruby>漢<rp>(</rp><rt>kan</rt><rp>)</rp></ruby><ruby><rtc><rt>x</rt></rtc></ruby>";
+        const { container: vrSsr } = renderToDom(
+          { ...opts, rehypePlugins: [rehypeRaw] },
+          validRubyMd,
+        );
+        expect(vrSsr.querySelectorAll("ruby > rp")).toHaveLength(2);
+        expect(vrSsr.querySelector("ruby > rt")?.textContent).toBe("kan");
+        expect(vrSsr.querySelector("ruby > rtc > rt")?.textContent).toBe("x");
+
+        const { container: vrDom, unmount: unmountVr } = render(
+          <HardenedReactMarkdown {...opts} rehypePlugins={[rehypeRaw]}>
+            {validRubyMd}
+          </HardenedReactMarkdown>,
+        );
+        expect(vrDom.querySelectorAll("ruby > rp")).toHaveLength(2);
+        expect(vrDom.querySelector("ruby > rt")?.textContent).toBe("kan");
+        expect(vrDom.querySelector("ruby > rtc > rt")?.textContent).toBe("x");
+        unmountVr();
+
+        // Single-read TOCTOU materialization in table structural containers across configurable, non-configurable, and prototype-inherited getters
+        const transformTableToctou = postHardenTreePlugin({ allowBlob: false });
+        for (const mode of ["configurable", "non-configurable", "inherited"] as const) {
+          // Case A: <table>[ch]</table> where read 1 -> "div", read 2 -> "tbody"
+          let tableChildReads = 0;
+          const makeMutatingTagNode = (first: string, second: string, extraChildren: any[] = []) => {
+            const getter = () => (++tableChildReads === 1 ? first : second);
+            if (mode === "inherited") {
+              const proto = {};
+              Object.defineProperty(proto, "tagName", { get: getter, enumerable: true, configurable: true });
+              const node: any = Object.create(proto);
+              node.type = "element";
+              node.properties = {};
+              node.children = extraChildren;
+              return node;
+            }
+            const node: any = { type: "element", properties: {}, children: extraChildren };
+            Object.defineProperty(node, "tagName", {
+              get: getter,
+              enumerable: true,
+              configurable: mode === "configurable",
+            });
+            return node;
+          };
+
+          const chDivToTbody = makeMutatingTagNode("div", "tbody", [
+            { type: "element", tagName: "tr", properties: {}, children: [] },
+          ]);
+          const tableTree: any = {
+            type: "root",
+            children: [
+              {
+                type: "element",
+                tagName: "table",
+                properties: {},
+                children: [chDivToTbody],
+              },
+            ],
+          };
+          const outTable = transformTableToctou(tableTree);
+          expect(tableChildReads).toBe(1);
+          expect(outTable.children[0].children).toHaveLength(0);
+
+          // Case B: <table><tbody><tr>[ch]</tr></tbody></table> where read 1 -> "form", read 2 -> "td"
+          tableChildReads = 0;
+          let unwrappedReads = 0;
+          const innerTd: any =
+            mode === "inherited"
+              ? (() => {
+                  const proto = {};
+                  Object.defineProperty(proto, "tagName", {
+                    get: () => (++unwrappedReads === 1 ? "td" : "script"),
+                    enumerable: true,
+                    configurable: true,
+                  });
+                  const n: any = Object.create(proto);
+                  n.type = "element";
+                  n.properties = {};
+                  n.children = [{ type: "text", value: "safe-cell" }];
+                  return n;
+                })()
+              : (() => {
+                  const n: any = {
+                    type: "element",
+                    properties: {},
+                    children: [{ type: "text", value: "safe-cell" }],
+                  };
+                  Object.defineProperty(n, "tagName", {
+                    get: () => (++unwrappedReads === 1 ? "td" : "script"),
+                    enumerable: true,
+                    configurable: mode === "configurable",
+                  });
+                  return n;
+                })();
+          const chFormToTd = makeMutatingTagNode("form", "td", [innerTd]);
+          const trTree: any = {
+            type: "root",
+            children: [
+              {
+                type: "element",
+                tagName: "table",
+                properties: {},
+                children: [
+                  {
+                    type: "element",
+                    tagName: "tbody",
+                    properties: {},
+                    children: [
+                      {
+                        type: "element",
+                        tagName: "tr",
+                        properties: {},
+                        children: [chFormToTd],
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+          };
+          const outTr = transformTableToctou(trTree);
+          expect(tableChildReads).toBe(1);
+          expect(unwrappedReads).toBe(1);
+          const survivingRowChildren = outTr.children[0].children[0].children[0].children;
+          expect(survivingRowChildren).toHaveLength(1);
+          expect(Object.getOwnPropertyDescriptor(survivingRowChildren[0], "tagName")?.get).toBeUndefined();
+          expect(survivingRowChildren[0].tagName).toBe("td");
+          expect(survivingRowChildren[0].tagName).toBe("td");
         }
 
         expect(errorSpy).not.toHaveBeenCalled();

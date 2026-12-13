@@ -50,55 +50,128 @@ export const BASE64_PAYLOAD_RE = /^[A-Za-z0-9+/= \t\r\n\f]+$/;
 // All Unicode control (\p{Cc}) and format (\p{Cf}) characters, plus U+180E, U+2028, U+2029
 export const CONTROL_CHAR_RE = new RegExp("[\\p{Cc}\\p{Cf}\\u180e\\u2028\\u2029]", "u");
 
-function decodeValidPercentRuns(input: string): string {
-  return input.replace(/(?:%[0-9a-f]{2})+/gi, (seq) => {
-    try {
-      return decodeURIComponent(seq);
-    } catch {
-      let out = "";
-      let idx = 0;
-      while (idx < seq.length) {
-        let matched = false;
-        for (let bytes = 4; bytes >= 1; bytes--) {
-          const end = idx + bytes * 3;
-          if (end <= seq.length) {
-            const slice = seq.slice(idx, end);
-            try {
-              out += decodeURIComponent(slice);
-              idx = end;
-              matched = true;
-              break;
-            } catch {
-              // try shorter UTF-8 sequence
-            }
-          }
-        }
-        if (!matched) {
-          out += seq.slice(idx, idx + 3);
-          idx += 3;
-        }
-      }
-      return out;
-    }
-  });
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  if (code >= 97 && code <= 102) return code - 87;
+  return -1;
 }
 
-export function hasControlChars(url: string): boolean {
-  if (CONTROL_CHAR_RE.test(url)) {
-    return true;
+function readPercentByte(input: string, idx: number): number {
+  if (idx + 2 >= input.length || input.charCodeAt(idx) !== 37) {
+    return -1;
   }
-  const partiallyDecoded = decodeValidPercentRuns(url);
-  if (partiallyDecoded !== url && CONTROL_CHAR_RE.test(partiallyDecoded)) {
-    return true;
+  const hi = hexNibble(input.charCodeAt(idx + 1));
+  const lo = hexNibble(input.charCodeAt(idx + 2));
+  return hi >= 0 && lo >= 0 ? (hi << 4) | lo : -1;
+}
+
+function hasPercentEncodedControlChars(input: string): boolean {
+  let i = input.indexOf("%");
+  if (i === -1) {
+    return false;
   }
-  if (/%(?:0[0-9a-f]|1[0-9a-f]|7f)/i.test(url)) {
-    return true;
+  const len = input.length;
+  while (i < len) {
+    if (input.charCodeAt(i) !== 37) {
+      i = input.indexOf("%", i + 1);
+      if (i === -1) {
+        return false;
+      }
+    }
+
+    const b0 = readPercentByte(input, i);
+    if (b0 < 0) {
+      i += 1;
+      continue;
+    }
+
+    // 1-byte UTF-8 (ASCII: U+0000..U+007F)
+    if (b0 <= 0x7f) {
+      if (b0 <= 0x1f || b0 === 0x7f) {
+        return true;
+      }
+      i += 3;
+      continue;
+    }
+
+    // 2-byte UTF-8 (U+0080..U+07FF)
+    if (b0 >= 0xc2 && b0 <= 0xdf) {
+      const b1 = readPercentByte(input, i + 3);
+      if (b1 >= 0x80 && b1 <= 0xbf) {
+        const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
+        if (cp <= 0x9f || CONTROL_CHAR_RE.test(String.fromCodePoint(cp))) {
+          return true;
+        }
+        i += 6;
+        continue;
+      }
+      i += 3;
+      continue;
+    }
+
+    // 3-byte UTF-8 (U+0800..U+FFFF excluding surrogates U+D800..U+DFFF)
+    if (b0 >= 0xe0 && b0 <= 0xef) {
+      const b1 = readPercentByte(input, i + 3);
+      const b1Min = b0 === 0xe0 ? 0xa0 : 0x80;
+      const b1Max = b0 === 0xed ? 0x9f : 0xbf;
+      if (b1 >= b1Min && b1 <= b1Max) {
+        const b2 = readPercentByte(input, i + 6);
+        if (b2 >= 0x80 && b2 <= 0xbf) {
+          const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
+          if (CONTROL_CHAR_RE.test(String.fromCodePoint(cp))) {
+            return true;
+          }
+          i += 9;
+          continue;
+        }
+      }
+      i += 3;
+      continue;
+    }
+
+    // 4-byte UTF-8 (U+10000..U+10FFFF)
+    if (b0 >= 0xf0 && b0 <= 0xf4) {
+      const b1 = readPercentByte(input, i + 3);
+      const b1Min = b0 === 0xf0 ? 0x90 : 0x80;
+      const b1Max = b0 === 0xf4 ? 0x8f : 0xbf;
+      if (b1 >= b1Min && b1 <= b1Max) {
+        const b2 = readPercentByte(input, i + 6);
+        if (b2 >= 0x80 && b2 <= 0xbf) {
+          const b3 = readPercentByte(input, i + 9);
+          if (b3 >= 0x80 && b3 <= 0xbf) {
+            const cp =
+              ((b0 & 0x07) << 18) |
+              ((b1 & 0x3f) << 12) |
+              ((b2 & 0x3f) << 6) |
+              (b3 & 0x3f);
+            if (CONTROL_CHAR_RE.test(String.fromCodePoint(cp))) {
+              return true;
+            }
+            i += 12;
+            continue;
+          }
+        }
+      }
+      i += 3;
+      continue;
+    }
+
+    // Invalid UTF-8 lead or stray continuation byte
+    i += 3;
   }
   return false;
 }
 
+export function hasControlChars(url: string): boolean {
+  if (typeof url !== "string") {
+    return true;
+  }
+  return CONTROL_CHAR_RE.test(url) || hasPercentEncodedControlChars(url);
+}
+
 export function isValidDataImageUrl(url: string): boolean {
-  if (!url || CONTROL_CHAR_RE.test(url)) {
+  if (typeof url !== "string" || !url || CONTROL_CHAR_RE.test(url)) {
     return false;
   }
   const match = SAFE_DATA_IMAGE_RE.exec(url);
@@ -113,15 +186,80 @@ export function isValidDataImageUrl(url: string): boolean {
   return true;
 }
 
-function getParsedProtocol(url: string): string | null {
+const FORBIDDEN_OPAQUE_HOST_RE = /[ <>"`^{}|[\]\\#/?:@]/;
+
+function isValidHttpHostname(hostname: string): boolean {
+  if (!hostname) return false;
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    return /^\[[0-9a-f:.]+\]$/i.test(hostname);
+  }
+  return (
+    /^[a-z0-9._-]+$/i.test(hostname) &&
+    !hostname.includes("..") &&
+    !hostname.startsWith(".")
+  );
+}
+
+function tryParseUrl(url: string): URL | null {
+  const trimmed = url.trim();
+  if (/^https?:(?!\/\/)/i.test(trimmed)) {
+    return null;
+  }
   try {
-    return new URL(url).protocol.toLowerCase();
+    const parsed = new URL(url);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      if (!isValidHttpHostname(parsed.hostname)) {
+        return null;
+      }
+    } else if (
+      parsed.hostname &&
+      !(parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")) &&
+      FORBIDDEN_OPAQUE_HOST_RE.test(parsed.hostname)
+    ) {
+      return null;
+    } else if (!parsed.hostname && parsed.pathname.startsWith("//")) {
+      const rest = parsed.pathname.slice(2);
+      const slashIdx = rest.indexOf("/");
+      const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+      const atIdx = authority.lastIndexOf("@");
+      const hostPort = atIdx === -1 ? authority : authority.slice(atIdx + 1);
+      if (hostPort && !hostPort.startsWith("[")) {
+        const colonIdx = hostPort.lastIndexOf(":");
+        const host = colonIdx === -1 ? hostPort : hostPort.slice(0, colonIdx);
+        const port = colonIdx === -1 ? "" : hostPort.slice(colonIdx + 1);
+        if (
+          (colonIdx !== -1 && !/^\d*$/.test(port)) ||
+          FORBIDDEN_OPAQUE_HOST_RE.test(host)
+        ) {
+          return null;
+        }
+      }
+    }
+    return parsed;
   } catch {
     return null;
   }
 }
 
+function getParsedProtocol(url: string): string | null {
+  const parsed = tryParseUrl(url);
+  return parsed ? parsed.protocol.toLowerCase() : null;
+}
+
 const NETWORK_PATH_RE = /^[\u0000-\u0020]*(?:\/[\t\r\n]*[\/\\]|\\)/;
+
+const SCHEME_WHITESPACE_RE =
+  /^[a-z][a-z0-9+.-]*:[\s\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]/i;
+
+const TEXT_FRAGMENT_DIRECTIVE_RE = /(?:(?::|%3a)(?:~|%7e)(?::|%3a))/i;
+
+function hasScrollToTextFragment(url: string): boolean {
+  const hashIndex = url.indexOf("#");
+  if (hashIndex === -1) {
+    return false;
+  }
+  return TEXT_FRAGMENT_DIRECTIVE_RE.test(url.slice(hashIndex + 1));
+}
 
 export function asciiToLowerCase(value: string): string {
   let out = "";
@@ -132,12 +270,19 @@ export function asciiToLowerCase(value: string): string {
   return out;
 }
 
-export function isDangerousUrl(url: unknown, allowImgData: boolean): boolean {
+export function isDangerousUrl(
+  url: unknown,
+  allowImgData: boolean,
+  preParsed?: URL | null,
+): boolean {
   if (typeof url !== "string") {
     return true;
   }
   const cleaned = url.replace(/[\u0000-\u0020]+/g, "");
-  const parsedProtocol = getParsedProtocol(url) ?? getParsedProtocol(cleaned);
+  const directParsed = preParsed !== undefined ? preParsed : tryParseUrl(url);
+  const parsedProtocol =
+    (directParsed ? directParsed.protocol.toLowerCase() : null) ??
+    getParsedProtocol(cleaned);
   if (parsedProtocol === "blob:" && !isValidBlobUrl(url)) {
     return true;
   }
@@ -179,22 +324,22 @@ export function isDangerousUrl(url: unknown, allowImgData: boolean): boolean {
   return false;
 }
 
-const BLOB_UNSAFE_INNER_RE = /(?:\.|%2e){2}|\\|%20/i;
+const BLOB_UNSAFE_INNER_RE = /(?:\.|%2e){2}|\\|%5c|%20/i;
 
 export function isValidBlobUrl(url: string): boolean {
-  if (
-    !/^blob:/i.test(url) ||
-    CONTROL_CHAR_RE.test(url) ||
-    /\s/.test(url)
-  ) {
+  if (typeof url !== "string" || hasControlChars(url)) {
     return false;
   }
-  const inner = url.slice(5);
+  const trimmed = url.trim();
+  if (!/^blob:/i.test(trimmed) || /\s/.test(trimmed)) {
+    return false;
+  }
+  const inner = trimmed.slice(5);
   if (!inner || inner === "invalid" || BLOB_UNSAFE_INNER_RE.test(inner)) {
     return false;
   }
   if (/^null\/[^/\s#?]+$/i.test(inner)) {
-    return true;
+    return !/%2f/i.test(inner);
   }
   if (!/^https?:\/\//i.test(inner)) {
     return false;
@@ -204,7 +349,14 @@ export function isValidBlobUrl(url: string): boolean {
     if (innerUrl.protocol !== "https:" && innerUrl.protocol !== "http:") {
       return false;
     }
-    if (!innerUrl.hostname || innerUrl.username || innerUrl.password) {
+    if (
+      !isValidHttpHostname(innerUrl.hostname) ||
+      innerUrl.username ||
+      innerUrl.password
+    ) {
+      return false;
+    }
+    if (BLOB_UNSAFE_INNER_RE.test(innerUrl.origin + innerUrl.pathname)) {
       return false;
     }
     return innerUrl.pathname.length > 1;
@@ -254,19 +406,23 @@ export function enforceUrlPolicy(
   allowImgData: boolean,
   allowedProtocolSet: Set<string>,
 ): string {
-  if (
-    typeof candidate !== "string" ||
-    !candidate ||
-    isDangerousUrl(candidate, allowImgData)
-  ) {
+  if (typeof candidate !== "string" || !candidate) {
     return "";
   }
 
-  if (hasControlChars(candidate)) {
+  const parsedUrl = tryParseUrl(candidate);
+  if (isDangerousUrl(candidate, allowImgData, parsedUrl)) {
+    return "";
+  }
+
+  if (hasControlChars(candidate) || hasScrollToTextFragment(candidate)) {
     return "";
   }
 
   const trimmed = candidate.trim();
+  if (SCHEME_WHITESPACE_RE.test(trimmed)) {
+    return "";
+  }
   if (trimmed.startsWith("#") && !isAnchorHref) {
     return "";
   }
@@ -275,15 +431,14 @@ export function enforceUrlPolicy(
     return "";
   }
 
-  const parsedProtocol = getParsedProtocol(candidate);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !parsedUrl) {
+    return "";
+  }
+
+  const parsedProtocol = parsedUrl ? parsedUrl.protocol.toLowerCase() : null;
   if (parsedProtocol) {
     if (parsedProtocol === "http:" || parsedProtocol === "https:") {
-      try {
-        const parsed = new URL(candidate);
-        if (parsed.username || parsed.password) {
-          return "";
-        }
-      } catch {
+      if (parsedUrl!.username || parsedUrl!.password) {
         return "";
       }
       return candidate;
@@ -350,7 +505,11 @@ export function filterSrcsetBlobCandidates(
     let descriptor = "";
 
     if (url.charAt(url.length - 1) === ",") {
-      url = url.replace(/,+$/, "");
+      let end = url.length;
+      while (end > 0 && url.charCodeAt(end - 1) === 44) {
+        end--;
+      }
+      url = url.slice(0, end);
     } else {
       const descStart = i;
       let inParens = false;

@@ -21,6 +21,7 @@ import {
 } from "./utils.js";
 import {
   VALID_HAST_TAG_NAME_RE,
+  DOCUMENT_CLOBBERING_ID_TAGS,
   isAllowedColonAttribute,
   processElementNode,
 } from "./elements.js";
@@ -117,6 +118,26 @@ export const MDX_SENSITIVE_ATTRS_LOWER = new Set([
   "autofocus",
   "popover",
   "form",
+  "for",
+  "htmlfor",
+  "download",
+  "usemap",
+  "list",
+  "slot",
+  "accesskey",
+  "headers",
+  "tabindex",
+  "allow",
+  "csp",
+  "allowfullscreen",
+  "browsingtopics",
+  "adauctionheaders",
+  "sandbox",
+  "type",
+  "anchor",
+  "contenteditable",
+  "align",
+  "shadowroot",
   "shadowrootmode",
   "shadowrootclonable",
   "shadowrootdelegatesfocus",
@@ -193,7 +214,7 @@ export function processMdxJsxNode(
 ): VisitAction {
   const removeOrNeutralizeMdx = (): VisitAction => {
     if (parent && index >= 0 && !Object.isFrozen(parent.children)) {
-      parent.children.splice(index, 1);
+      parent.children[index] = null;
       return "remove";
     }
     setPlainProperty(node, "name", null);
@@ -291,8 +312,11 @@ export function processMdxJsxNode(
     ) {
       continue;
     }
-    // Drop inline event handlers (including namespaced e.g. x:onClick)
-    if (/^on[a-z]/.test(lower) || /^on[a-z]/.test(localLower)) {
+    // Drop inline event handlers (including namespaced e.g. x:onClick and non-alpha on-xml/on1/on_foo)
+    if (
+      (lower.length > 2 && lower.startsWith("on")) ||
+      (localLower.length > 2 && localLower.startsWith("on"))
+    ) {
       continue;
     }
     // Drop non-href XLink attributes (xLinkActuate, xLinkShow, xLinkRole, etc.)
@@ -317,6 +341,13 @@ export function processMdxJsxNode(
     }
     // Drop duplicate case-variant attributes fail-closed
     if ((seenAttrNamesLower.get(lower) ?? 0) > 1) {
+      continue;
+    }
+    // Drop DOM-clobbering id (string, shorthand, or expression) on <object> / <embed>
+    if (
+      DOCUMENT_CLOBBERING_ID_TAGS.has(localTag) &&
+      (lower === "id" || localLower === "id")
+    ) {
       continue;
     }
     const isExprValue =

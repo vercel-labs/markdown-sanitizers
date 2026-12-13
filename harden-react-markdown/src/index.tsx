@@ -12,6 +12,7 @@ import {
   serializeStructuralValue,
   snapshotKey,
   snapshotStringArrayProp,
+  toWellFormedString,
 } from "./options";
 import { postHardenTreePlugin } from "./post-harden-plugin";
 import {
@@ -60,7 +61,8 @@ export default function hardenReactMarkdown(
     ...props
   }: Options & HardenReactMarkdownOptions) {
     // One-shot sparse-safe snapshots defeat TOCTOU Proxy arrays, string-iterables, revoked Proxies, and sparse DoS
-    const safeChildren = typeof children === "string" ? children : undefined;
+    const safeChildren =
+      typeof children === "string" ? toWellFormedString(children) : undefined;
     const safeLinkPrefixes = snapshotStringArrayProp(allowedLinkPrefixes);
     const safeImagePrefixes = snapshotStringArrayProp(allowedImagePrefixes);
     const safeProtocols = snapshotStringArrayProp(allowedProtocols);

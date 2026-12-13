@@ -6,6 +6,13 @@ import rehypeStringify from "rehype-stringify";
 import type { Element, ElementContent, Root as HastRoot } from "hast";
 import { harden, BlockPolicy, type BlockPolicyType } from "../index.js";
 import {
+  hasControlChars,
+  sanitizeSrcSet,
+  transformUrl,
+  rejectUnsafeHost,
+  serializeNonHttpUrl,
+} from "../url.js";
+import {
   SEED,
   createRng,
   TRUSTED_ORIGIN,
@@ -1824,5 +1831,478 @@ describe("Structured fuzzing: pre-trim control-char rejection in CSS URLs, <meta
       expect(srcSetHtml).not.toContain(`${ch}1x`);
       expect(srcSetHtml).not.toContain(" 1x");
     }
+  });
+});
+
+// ============================================================================
+// Suite AZ: blob: URL validation hardening and hasControlChars() UTF-8 decoder
+// ============================================================================
+
+describe("Structured fuzzing: blob: encoded controls/traversal and hasControlChars() performance", () => {
+  const blobOpts: HardenOptions = {
+    defaultOrigin: TRUSTED_ORIGIN,
+    allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/docs`],
+    allowedImagePrefixes: [`${TRUSTED_ORIGIN}/images`],
+    allowBlob: true,
+    imageBlockPolicy: BlockPolicy.remove,
+  };
+
+  it("rejects percent-encoded control/format chars in blob:https:// and blob:null/ URLs and traversal/backslash in blob:null/", () => {
+    const blockedBlobUrls = [
+      `blob:${TRUSTED_ORIGIN}/id%00`,
+      `blob:${TRUSTED_ORIGIN}/id%0d%0a`,
+      `blob:${TRUSTED_ORIGIN}/id%e2%80%ae`,
+      `blob:${TRUSTED_ORIGIN}/id%ef%bb%bf`,
+      `blob:${TRUSTED_ORIGIN}/id%c2%ad`,
+      `blob:${TRUSTED_ORIGIN}/id%d8%9c`,
+      `blob:${TRUSTED_ORIGIN}/id%f3%a0%80%81`,
+      "blob:null/id%00",
+      "blob:null/id%0d%0a",
+      "blob:null/id%e2%80%ae",
+      "blob:null/id%ef%bb%bf",
+      "blob:null/id%c2%ad",
+      "blob:null/id%f3%a0%80%81",
+      "blob:null/%2e%2e",
+      "blob:null/a%2f%2e%2e%2fb",
+      "blob:null/%2e%2e%5cx",
+      "blob:null/a\\b",
+      "blob:null/a%2e%2e%2fb",
+      "blob:null/a%2fb",
+      "blob:null/a%5cb",
+      "blob:https://app.example/a%2e%2e%2fb",
+      `blob:${TRUSTED_ORIGIN}/a%2e%2e%2fb`,
+      `blob:${TRUSTED_ORIGIN}/a%5cb`,
+      `blob:${TRUSTED_ORIGIN}/a%20b`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000 800w`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000\t800w`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000?/\\evil.example`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000?%2e%2e`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000?%5c`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000#%20`,
+      "blob:null/550e8400-e29b-41d4-a716-446655440000#",
+      "blob:null/550e8400-e29b-41d4-a716-446655440000?",
+      `\tblob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000`,
+      `\nblob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000`,
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000\r`,
+      "\tblob:null/550e8400-e29b-41d4-a716-446655440000",
+      "blob:https://allowed\uff0e.example/550e8400-e29b-41d4-a716-446655440000",
+      "blob:https://allowed\u3002.example/550e8400-e29b-41d4-a716-446655440000",
+      "blob:https://allowed\uff61.example/550e8400-e29b-41d4-a716-446655440000",
+      "blob:https://all*wed.example/1234t",
+      'blob:https://a"onerror="void(0)/550e8400-e29b-41d4-a716-446655440000',
+    ];
+
+    for (const url of blockedBlobUrls) {
+      const tree = wrapInRoot(makeEl("img", { src: url, alt: "x" }));
+      const html = runAndVerify(tree, blobOpts, `blocked blob: ${url}`);
+      expect(html, `Expected blocked blob URL ${url} to be removed`).toBe("");
+    }
+
+    // Valid blob: URLs remain preserved (with ^ and | canonicalized to %5E / %7C)
+    for (const [inputUrl, expectedUrl] of [
+      [
+        `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000`,
+        `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000`,
+      ],
+      [
+        "blob:null/550e8400-e29b-41d4-a716-446655440000",
+        "blob:null/550e8400-e29b-41d4-a716-446655440000",
+      ],
+      [`blob:${TRUSTED_ORIGIN}/1234^`, `blob:${TRUSTED_ORIGIN}/1234%5E`],
+      [`blob:${TRUSTED_ORIGIN}/1234|`, `blob:${TRUSTED_ORIGIN}/1234%7C`],
+    ] as const) {
+      const tree = wrapInRoot(makeEl("img", { src: inputUrl, alt: "ok" }));
+      const html1 = runAndVerify(tree, blobOpts, `valid blob: ${inputUrl}`);
+      const html2 = unified()
+        .use(rehypeStringify)
+        .stringify(harden(blobOpts)(tree) as HastRoot);
+      expect(html1).toContain(`src="${expectedUrl}"`);
+      expect(html2).toBe(html1);
+    }
+  });
+
+  it("decodes UTF-8 percent-encoded control/format chars accurately without throwing on invalid %ff bursts", () => {
+    const encodedControls = [
+      "%00",
+      "%0a",
+      "%0d%0a",
+      "%7f",
+      "%c2%80",
+      "%c2%9f",
+      "%c2%ad",
+      "%d8%9c",
+      "%e1%a0%8e",
+      "%e2%80%a8",
+      "%e2%80%a9",
+      "%e2%80%ae",
+      "%ef%bb%bf",
+      "%f0%91%82%bd",
+      "%f3%a0%80%81",
+      "%ff%e2%80%ae",
+      "%e2%80%c2%ad",
+      "%%e2%80%ae",
+    ];
+    for (const seq of encodedControls) {
+      expect(
+        hasControlChars(`https://example.com/${seq}`),
+        `Expected hasControlChars to detect ${seq}`,
+      ).toBe(true);
+    }
+
+    const nonControls = [
+      "https://example.com/hello%20world",
+      "https://example.com/%c3%a9",
+      "https://example.com/%e2%9c%93",
+      "https://example.com/%f0%9f%98%80",
+      "https://example.com/%ff%fe%fd",
+      "https://example.com/%c0%80",
+      "https://example.com/%ed%a0%80",
+      "https://example.com/%f4%90%80%80",
+    ];
+    for (const url of nonControls) {
+      expect(
+        hasControlChars(url),
+        `Expected hasControlChars to allow ${url}`,
+      ).toBe(false);
+    }
+
+    // 10KB of invalid %ff bytes must execute without exception-storm latency (<5ms)
+    const tenKbInvalid = "%ff".repeat(3414);
+    hasControlChars(tenKbInvalid); // warm JIT
+    const start = performance.now();
+    const res = hasControlChars(tenKbInvalid);
+    const elapsedMs = performance.now() - start;
+    expect(res).toBe(false);
+    expect(elapsedMs).toBeLessThan(5);
+
+    // Non-string and exotic inputs fail closed (return true) without throwing
+    const throwingProxy = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error("boom");
+        },
+      },
+    );
+    const { proxy: revokedProxy, revoke } = Proxy.revocable({}, {});
+    revoke();
+    for (const bad of [
+      null,
+      undefined,
+      0,
+      {},
+      Object.create(null),
+      Symbol("x"),
+      throwingProxy,
+      revokedProxy,
+    ]) {
+      expect(hasControlChars(bad as unknown as string)).toBe(true);
+    }
+  });
+
+  it("handles 16KB comma and whitespace srcset inputs in linear time (<15ms)", () => {
+    const commaUrl = `${TRUSTED_ORIGIN}/images/a` + ",".repeat(16384);
+    const transformedTrailingCommas = `${TRUSTED_ORIGIN}/images/a` + ",".repeat(16384) + "\u00a0 1x";
+    const spaceDesc =
+      `${TRUSTED_ORIGIN}/images/a ` +
+      " ".repeat(8192) +
+      "2x" +
+      " ".repeat(8192) +
+      `, ${TRUSTED_ORIGIN}/images/b 1x`;
+
+    // Warm JIT
+    sanitizeSrcSet(`${TRUSTED_ORIGIN}/images/a,,, 1x`, [`${TRUSTED_ORIGIN}/images`], TRUSTED_ORIGIN, false, false);
+
+    for (const payload of [commaUrl, transformedTrailingCommas, spaceDesc]) {
+      const start = performance.now();
+      const out = sanitizeSrcSet(
+        payload,
+        [`${TRUSTED_ORIGIN}/images`],
+        TRUSTED_ORIGIN,
+        false,
+        false,
+      );
+      const elapsedMs = performance.now() - start;
+      expect(elapsedMs, `16KB srcset took ${elapsedMs.toFixed(1)}ms (>15ms)`).toBeLessThan(15);
+      expect(out).not.toBeNull();
+    }
+  });
+
+  it("blocks Scroll-to-Text-Fragment (#:~:text=) directives in hash-only and http(s) URLs while preserving normal fragments", () => {
+    const linkOpts: HardenOptions = {
+      defaultOrigin: TRUSTED_ORIGIN,
+      allowedLinkPrefixes: [`${TRUSTED_ORIGIN}/docs`],
+      allowedImagePrefixes: [`${TRUSTED_ORIGIN}/images`],
+      linkBlockPolicy: BlockPolicy.remove,
+    };
+
+    const blockedFragmentUrls = [
+      "#:~:text=SECRET",
+      "#section:~:text=SECRET",
+      "#%3a~%3atext=SECRET",
+      "#%3A%7E%3Atext=SECRET",
+      "#:%7e:text=SECRET",
+      `${TRUSTED_ORIGIN}/docs/page#:~:text=SECRET`,
+      `${TRUSTED_ORIGIN}/docs/page#section:~:text=SECRET`,
+      `${TRUSTED_ORIGIN}/docs/page#%3a~%3atext=SECRET`,
+      `${TRUSTED_ORIGIN}/docs/page#%3a%7e%3atext=SECRET`,
+      "mailto:user@app.example#:~:text=bar",
+      `blob:${TRUSTED_ORIGIN}/550e8400-e29b-41d4-a716-446655440000#:~:text=bar`,
+    ];
+
+    for (const href of blockedFragmentUrls) {
+      const tree = wrapInRoot(makeEl("a", { href }, [{ type: "text", value: "go" }]));
+      const html = runAndVerify(tree, linkOpts, `blocked text fragment: ${href}`);
+      expect(html, `Expected text fragment URL ${href} to be removed`).toBe("");
+    }
+
+    for (const validHref of [
+      "#section-1",
+      "#",
+      `${TRUSTED_ORIGIN}/docs/page#section-1`,
+    ]) {
+      const tree = wrapInRoot(makeEl("a", { href: validHref }, [{ type: "text", value: "ok" }]));
+      const html = runAndVerify(tree, linkOpts, `valid fragment: ${validHref}`);
+      expect(html).toContain(`href="${validHref}"`);
+    }
+
+    // Scheme immediately followed by ASCII or Unicode whitespace, malformed http(s): without //,
+    // or unsafe hostname characters (%, *, whitespace) fail closed even under wildcard prefixes
+    const wildcardLinkOpts: HardenOptions = {
+      defaultOrigin: TRUSTED_ORIGIN,
+      allowedLinkPrefixes: ["*"],
+      allowedImagePrefixes: ["*"],
+      linkBlockPolicy: BlockPolicy.remove,
+    };
+    for (const badUrl of [
+      `https:\u00a0//${UNTRUSTED_ORIGIN.slice("https://".length)}/probe`,
+      `https:\u3000//${UNTRUSTED_ORIGIN.slice("https://".length)}/probe`,
+      `https: //${UNTRUSTED_ORIGIN.slice("https://".length)}/probe`,
+      `http:\u00a0//${UNTRUSTED_ORIGIN.slice("https://".length)}/probe`,
+      `https:/ /${TRUSTED_ORIGIN.slice("https://".length)}/ok`,
+      `https:%20//${TRUSTED_ORIGIN.slice("https://".length)}/ok`,
+      "https:'foo",
+      `https:// ${UNTRUSTED_ORIGIN.slice("https://".length)}/probe`,
+      "https://allowed*.example/ok",
+      "https://%20allowed.example/ok",
+      'https://a"onerror="void(0)/',
+      "https://a'b=c~d/ok",
+      "https://allowed..example/ok",
+    ]) {
+      for (const opts of [linkOpts, wildcardLinkOpts]) {
+        const tree = wrapInRoot(makeEl("a", { href: badUrl }, [{ type: "text", value: "go" }]));
+        const html = runAndVerify(tree, opts, `malformed http(s) URL: ${JSON.stringify(badUrl)}`);
+        expect(html).toBe("");
+      }
+    }
+
+    // Valid DNS, IDN (punycode), IPv4, and IPv6 hostnames stay allowed under wildcard prefixes
+    for (const [validHostUrl, expectedHref] of [
+      ["https://allowed.example/ok", "https://allowed.example/ok"],
+      ["https://münchen.example/ok", "https://xn--mnchen-3ya.example/ok"],
+      ["https://127.0.0.1:8080/ok", "https://127.0.0.1:8080/ok"],
+      ["https://[::1]:8443/ok", "https://[::1]:8443/ok"],
+    ] as const) {
+      const tree = wrapInRoot(makeEl("a", { href: validHostUrl }, [{ type: "text", value: "ok" }]));
+      const html = runAndVerify(tree, wildcardLinkOpts, `valid host: ${validHostUrl}`);
+      expect(html).toContain(`href="${expectedHref}"`);
+    }
+
+    // Canonicalize ^ -> %5E and | -> %7C in pathname across absolute and relative URLs (2-pass idempotent)
+    for (const [input, expected] of [
+      [`${TRUSTED_ORIGIN}/docs/ok^1`, `${TRUSTED_ORIGIN}/docs/ok%5E1`],
+      [`${TRUSTED_ORIGIN}/docs/ok|1`, `${TRUSTED_ORIGIN}/docs/ok%7C1`],
+      ["/docs/ok^1|2", "/docs/ok%5E1%7C2"],
+    ] as const) {
+      const tree = wrapInRoot(makeEl("a", { href: input }, [{ type: "text", value: "ok" }]));
+      const html1 = runAndVerify(tree, linkOpts, `canonicalize pathname pass 1: ${input}`);
+      const html2 = unified()
+        .use(rehypeStringify)
+        .stringify(harden(linkOpts)(tree) as HastRoot);
+      expect(html1).toContain(`href="${expected}"`);
+      expect(html2).toBe(html1);
+    }
+
+    // Custom allowedProtocols also canonicalize ^ -> %5E and | -> %7C in pathname (2-pass idempotent)
+    const customPass1 = transformUrl(
+      "vscode://file/a^|",
+      ["https://allowed.example/"],
+      "https://allowed.example",
+      { allowedProtocols: ["vscode:"] },
+    );
+    expect(customPass1).toBe("vscode://file/a%5E%7C");
+    const customPass2 = transformUrl(
+      customPass1!,
+      ["https://allowed.example/"],
+      "https://allowed.example",
+      { allowedProtocols: ["vscode:"] },
+    );
+    expect(customPass2).toBe(customPass1);
+
+    // Forbidden WHATWG opaque host code points fail closed on non-HTTP(S) schemes
+    for (const badOpaqueHost of [
+      "vscode://fil|/a",
+      "vscode://fil</a",
+      "vscode://fil^/a",
+    ]) {
+      expect(
+        transformUrl(
+          badOpaqueHost,
+          ["https://allowed.example/"],
+          "https://allowed.example",
+          { allowedProtocols: ["vscode:"] },
+        ),
+      ).toBeNull();
+    }
+
+    // Non-HTTP(S) scheme:// path encoding matches across engines (including empty-hostname //authority parsers)
+    expect(
+      transformUrl(
+        "vscode://file/a^<!-->|",
+        ["https://allowed.example/"],
+        "https://allowed.example",
+        { allowedProtocols: ["vscode:"] },
+      ),
+    ).toBe("vscode://file/a%5E%3C!--%3E%7C");
+
+    const geckoStyleBad = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "//fil|/a",
+      href: "vscode://fil|/a",
+    } as unknown as URL;
+    expect(rejectUnsafeHost(geckoStyleBad)).toBeNull();
+
+    const geckoStyleBadPort = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "//file:abc/a",
+      href: "vscode://file:abc/a",
+    } as unknown as URL;
+    expect(rejectUnsafeHost(geckoStyleBadPort)).toBeNull();
+
+    const geckoStylePath = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "//file/a^<!-->|",
+      href: "vscode://file/a^<!-->|",
+    } as unknown as URL;
+    expect(rejectUnsafeHost(geckoStylePath)).toBe(geckoStylePath);
+    expect(serializeNonHttpUrl(geckoStylePath)).toBe(
+      "vscode://file/a%5E%3C!--%3E%7C",
+    );
+
+    const emptyPortAuthority = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "//https://example/p",
+      href: "vscode://https://example/p",
+    } as unknown as URL;
+    expect(rejectUnsafeHost(emptyPortAuthority)).toBe(emptyPortAuthority);
+    expect(serializeNonHttpUrl(emptyPortAuthority)).toBe(
+      "vscode://https//example/p",
+    );
+
+    const userinfoAuthority = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "//fi=@allowed.example",
+      href: "vscode://fi=@allowed.example",
+    } as unknown as URL;
+    expect(rejectUnsafeHost(userinfoAuthority)).toBe(userinfoAuthority);
+    expect(serializeNonHttpUrl(userinfoAuthority)).toBe(
+      "vscode://fi%3D@allowed.example",
+    );
+
+    // Single-slash non-HTTP(S) custom-scheme paths encode WHATWG path chars identically across engines
+    expect(
+      transformUrl(
+        "vscode:/<tbody>/file/a^|",
+        ["https://allowed.example/"],
+        "https://allowed.example",
+        { allowedProtocols: ["vscode:"] },
+      ),
+    ).toBe("vscode:/%3Ctbody%3E/file/a%5E%7C");
+
+    const singleSlashUnencoded = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "/<tbody>/file/a^|",
+      href: "vscode:/<tbody>/file/a^|",
+    } as unknown as URL;
+    expect(serializeNonHttpUrl(singleSlashUnencoded)).toBe(
+      "vscode:/%3Ctbody%3E/file/a%5E%7C",
+    );
+
+    // Non-HTTP(S) query apostrophes canonicalize to %27 across engines (2-pass idempotent)
+    const mailtoPass1 = transformUrl(
+      "mailto:user@allowed.example?subject=it's",
+      ["https://allowed.example/"],
+      "https://allowed.example",
+    );
+    expect(mailtoPass1).toBe("mailto:user@allowed.example?subject=it%27s");
+    const mailtoPass2 = transformUrl(
+      mailtoPass1!,
+      ["https://allowed.example/"],
+      "https://allowed.example",
+    );
+    expect(mailtoPass2).toBe(mailtoPass1);
+
+    // Non-HTTP(S) queries encode full WHATWG query percent-encode set (space, ", ', <, >) across engines
+    expect(
+      transformUrl(
+        'vscode:/a?q=<b> "',
+        ["https://allowed.example/"],
+        "https://allowed.example",
+        { allowedProtocols: ["vscode:"] },
+      ),
+    ).toBe("vscode:/a?q=%3Cb%3E%20%22");
+    expect(
+      transformUrl(
+        'mailto:user@allowed.example?subject=<b> "',
+        ["https://allowed.example/"],
+        "https://allowed.example",
+      ),
+    ).toBe("mailto:user@allowed.example?subject=%3Cb%3E%20%22");
+    const unencodedQueryUrl = {
+      protocol: "vscode:",
+      hostname: "",
+      pathname: "/a",
+      search: '?q=<b> "',
+      href: 'vscode:/a?q=<b> "',
+    } as unknown as URL;
+    expect(serializeNonHttpUrl(unencodedQueryUrl)).toBe(
+      "vscode:/a?q=%3Cb%3E%20%22",
+    );
+
+    // Non-special authority URL with userinfo + empty path + non-empty hash normalizes to "/#..." (2-pass idempotent)
+    const userinfoHashPass1 = transformUrl(
+      "vscode://u@host#frag",
+      ["https://allowed.example/"],
+      "https://allowed.example",
+      { allowedProtocols: ["vscode:"] },
+    );
+    expect(userinfoHashPass1).toBe("vscode://u@host/#frag");
+    const userinfoHashPass2 = transformUrl(
+      userinfoHashPass1!,
+      ["https://allowed.example/"],
+      "https://allowed.example",
+      { allowedProtocols: ["vscode:"] },
+    );
+    expect(userinfoHashPass2).toBe(userinfoHashPass1);
+
+    const geckoUserinfoHash = {
+      protocol: "vscode:",
+      hostname: "",
+      username: "",
+      password: "",
+      pathname: "//u@host",
+      search: "",
+      hash: "#frag",
+      href: "vscode://u@host#frag",
+    } as unknown as URL;
+    expect(serializeNonHttpUrl(geckoUserinfoHash)).toBe(
+      "vscode://u@host/#frag",
+    );
   });
 });

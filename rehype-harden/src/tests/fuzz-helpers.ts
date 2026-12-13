@@ -851,7 +851,7 @@ export function assertTreeInvariants(
 
         // No inline on* event handler attributes survive
         expect(
-          /^on[a-z]/.test(lower),
+          lower.length > 2 && lower.startsWith("on"),
           `${context}: event handler ${key} survived on <${tagLower}>`,
         ).toBe(false);
 
@@ -926,7 +926,15 @@ export function assertTreeInvariants(
             const m = /^\s*(\d+(?:\.\d*)?)\s*(?:([;,])\s*(?:url\s*=\s*)?([\s\S]*))?$/i.exec(contentVal);
             expect(m, `${context}: malformed <meta refresh> survived: ${contentVal}`).not.toBeNull();
             if (m && m[2] && m[3]?.trim()) {
-              assertUrlAllowed(m[3].trim(), {
+              let refreshUrl = m[3].trim();
+              if (
+                refreshUrl.length >= 2 &&
+                refreshUrl.startsWith('"') &&
+                refreshUrl.endsWith('"')
+              ) {
+                refreshUrl = refreshUrl.slice(1, -1);
+              }
+              assertUrlAllowed(refreshUrl, {
                 tagName: tagLower,
                 attrLower: "content",
                 config,
