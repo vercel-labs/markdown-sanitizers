@@ -1,5 +1,11 @@
 # markdown-to-markdown-sanitizer
 
+## 1.1.6
+
+### Patch Changes
+
+- f6573cd: Additional defense-in-depth hardening and expanded test coverage across URL normalization, CSS and DOM/MDX sanitization, Markdown serialization, and React 19 rendering consistency.
+
 ## 1.1.5
 
 ### Patch Changes
