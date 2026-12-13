@@ -20,10 +20,9 @@ import {
   tableHasHeadingRow,
 } from "./dom-helpers.js";
 import {
-  BLANK_LINE_RE,
+  collapseBlankLines,
+  collapseLineSeparatorsToSpace,
   commonmarkEscape,
-  EDGE_HORIZONTAL_WS_RE,
-  EDGE_LINE_BREAK_RE,
   enforceInlineCodeBoundaries,
   formatFencedCodeBlock,
   formatInlineCode,
@@ -32,11 +31,11 @@ import {
   HAS_LINE_SEPARATOR_RE,
   HAS_MARKDOWN_SYNTAX_CHAR_RE,
   hasBlockDescendant,
-  INLINE_LINK_LINE_SEPARATOR_RE,
   isFirstElementSibling,
   LINE_SEPARATOR_RE,
   MARKDOWN_SYNTAX_CHAR_RE,
   pickInlineCodeMarkers,
+  trimInlineDelimiterEdges,
   wrapInlineDelimiterSafely,
 } from "./markdown-formatting.js";
 import { SanitizeOptions } from "./types.js";
@@ -108,9 +107,7 @@ export class MarkdownSanitizer {
       filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
       replacement: (content, node) => {
         const hLevel = Number(node.nodeName.charAt(1));
-        const singleLine = content
-          .replace(INLINE_LINK_LINE_SEPARATOR_RE, " ")
-          .trim();
+        const singleLine = collapseLineSeparatorsToSpace(content).trim();
         if (!singleLine) {
           return "";
         }
@@ -128,10 +125,7 @@ export class MarkdownSanitizer {
         if (hasBlockDescendant(node as unknown as DomLikeNode)) {
           return content;
         }
-        const collapsed = content
-          .replace(EDGE_LINE_BREAK_RE, "")
-          .replace(EDGE_HORIZONTAL_WS_RE, "")
-          .replace(BLANK_LINE_RE, "  \n");
+        const collapsed = collapseBlankLines(trimInlineDelimiterEdges(content));
         if (!collapsed.trim()) {
           return "";
         }
@@ -167,10 +161,7 @@ export class MarkdownSanitizer {
         if (hasBlockDescendant(node as unknown as DomLikeNode)) {
           return content;
         }
-        const collapsed = content
-          .replace(EDGE_LINE_BREAK_RE, "")
-          .replace(EDGE_HORIZONTAL_WS_RE, "")
-          .replace(BLANK_LINE_RE, "  \n");
+        const collapsed = collapseBlankLines(trimInlineDelimiterEdges(content));
         if (!collapsed.trim()) {
           return "";
         }
@@ -215,9 +206,7 @@ export class MarkdownSanitizer {
           : "";
         const title = cleanTitle ? cleanTitle.replace(/"/g, '\\"') : "";
         const titlePart = title ? ` "${title}"` : "";
-        const singleLineContent = content
-          .replace(INLINE_LINK_LINE_SEPARATOR_RE, " ")
-          .trim();
+        const singleLineContent = collapseLineSeparatorsToSpace(content).trim();
         const inListItem = hasAncestor(
           node as unknown as DomLikeNode,
           LI_TAGS,
@@ -275,7 +264,7 @@ export class MarkdownSanitizer {
             return content;
           }
         }
-        const trimmedContent = content.replace(EDGE_HORIZONTAL_WS_RE, "");
+        const trimmedContent = trimInlineDelimiterEdges(content);
         if (!trimmedContent) {
           return "";
         }

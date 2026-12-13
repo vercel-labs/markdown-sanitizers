@@ -193,16 +193,90 @@ export function escapePipesForTableCell(text: string): string {
 export const LINE_SEPARATOR_RE = /\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029]/g;
 // eslint-disable-next-line no-control-regex
 export const HAS_LINE_SEPARATOR_RE = /[\r\n\u000B\u000C\u0085\u2028\u2029]/;
-export const INLINE_LINK_LINE_SEPARATOR_RE =
-  // eslint-disable-next-line no-control-regex
-  /\s*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])+\s*/g;
-export const BLANK_LINE_RE =
-  // eslint-disable-next-line no-control-regex
-  /[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029]))+/gu;
-export const EDGE_LINE_BREAK_RE =
-  // eslint-disable-next-line no-control-regex
-  /^(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])[ \t\p{Zs}]*)+|(?:[ \t\p{Zs}]*(?:\r\n|[\r\n\u000B\u000C\u0085\u2028\u2029])[ \t\p{Zs}]*)+$/gu;
-export const EDGE_HORIZONTAL_WS_RE = /^[\s\u0085\p{Zs}]+|[\s\u0085\p{Zs}]+$/gu;
+const INLINE_EDGE_WS_CHAR_RE = /^[\s\u0085\p{Zs}]$/u;
+const HORIZONTAL_WS_CHAR_RE = /^[ \t\p{Zs}]$/u;
+// eslint-disable-next-line no-control-regex
+const LINE_BREAK_CHAR_RE = /^[\r\n\u000B\u000C\u0085\u2028\u2029]$/;
+
+export function trimInlineDelimiterEdges(content: string): string {
+  let start = 0;
+  let end = content.length;
+  while (start < end && INLINE_EDGE_WS_CHAR_RE.test(content[start])) {
+    start++;
+  }
+  while (end > start && INLINE_EDGE_WS_CHAR_RE.test(content[end - 1])) {
+    end--;
+  }
+  return content.slice(start, end);
+}
+
+export function collapseBlankLines(content: string): string {
+  if (!HAS_LINE_SEPARATOR_RE.test(content)) {
+    return content;
+  }
+  let out = "";
+  let i = 0;
+  const len = content.length;
+  while (i < len) {
+    const runStart = i;
+    while (i < len && HORIZONTAL_WS_CHAR_RE.test(content[i])) {
+      i++;
+    }
+    let breakCount = 0;
+    let afterLastBreak = i;
+    while (i < len && LINE_BREAK_CHAR_RE.test(content[i])) {
+      if (content[i] === "\r" && i + 1 < len && content[i + 1] === "\n") {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      breakCount++;
+      afterLastBreak = i;
+      while (i < len && HORIZONTAL_WS_CHAR_RE.test(content[i])) {
+        i++;
+      }
+    }
+    if (breakCount >= 2) {
+      out += "  \n";
+      if (i > afterLastBreak) {
+        out += content.slice(afterLastBreak, i);
+      }
+    } else if (i > runStart) {
+      out += content.slice(runStart, i);
+    } else {
+      out += content[i];
+      i++;
+    }
+  }
+  return out;
+}
+
+export function collapseLineSeparatorsToSpace(content: string): string {
+  if (!HAS_LINE_SEPARATOR_RE.test(content)) {
+    return content;
+  }
+  let out = "";
+  let i = 0;
+  const len = content.length;
+  while (i < len) {
+    if (INLINE_EDGE_WS_CHAR_RE.test(content[i])) {
+      const runStart = i;
+      let hasLineBreak = false;
+      while (i < len && INLINE_EDGE_WS_CHAR_RE.test(content[i])) {
+        if (LINE_BREAK_CHAR_RE.test(content[i])) {
+          hasLineBreak = true;
+        }
+        i++;
+      }
+      out += hasLineBreak ? " " : content.slice(runStart, i);
+    } else {
+      out += content[i];
+      i++;
+    }
+  }
+  return out;
+}
+
 export const HAS_MARKDOWN_SYNTAX_CHAR_RE =
   /[\<\>\&\"\'\[\]\:\=\/\!\(\)\\\@\.\`\~\|]/;
 export const MARKDOWN_SYNTAX_CHAR_RE =

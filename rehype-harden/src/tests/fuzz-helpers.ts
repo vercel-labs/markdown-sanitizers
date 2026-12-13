@@ -760,6 +760,8 @@ export function assertUrlAllowed(
   ).toBe(true);
 }
 
+const htmlSerializer = unified().use(rehypeStringify).freeze();
+
 export function assertTreeInvariants(
   tree: HastRoot | Element,
   config: HardenOptions,
@@ -1097,7 +1099,7 @@ export function assertTreeInvariants(
 
   if (skipStringify) return "";
   // Invariant 7: Serialization succeeds
-  return unified().use(rehypeStringify).stringify(tree as HastRoot);
+  return htmlSerializer.stringify(tree as HastRoot);
 }
 
 export function runAndVerify(

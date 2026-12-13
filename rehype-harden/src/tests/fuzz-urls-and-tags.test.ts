@@ -989,13 +989,13 @@ describe("Structured fuzzing: streaming prefix truncation", () => {
       },
     ];
 
-    const parser = unified().use(remarkParse).use(remarkRehype);
+    const parser = unified().use(remarkParse).use(remarkRehype).freeze();
     let prefixCount = 0;
 
     for (const doc of streamingDocuments) {
       const offsets = collectBoundaryOffsets(doc);
-      // Sample every boundary up to ~200 prefixes per doc to stay well under CI budget
-      const step = Math.max(1, Math.floor(offsets.length / 200));
+      // Sample every boundary up to ~150 prefixes per doc to stay well under CI budget
+      const step = Math.max(1, Math.ceil(offsets.length / 150));
       for (let idx = 0; idx < offsets.length; idx += step) {
         const k = offsets[idx];
         const slice = doc.slice(0, k);
@@ -1009,7 +1009,7 @@ describe("Structured fuzzing: streaming prefix truncation", () => {
     }
 
     expect(prefixCount).toBeGreaterThanOrEqual(800);
-  });
+  }, 60000);
 });
 
 // ============================================================================

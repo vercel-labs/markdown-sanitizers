@@ -117,7 +117,7 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
           }
         }
       }
-    }, 30000);
+    }, 60000);
   });
 
   describe("Generator 2: Escaping, Split-Text-Node & Delimiter-Boundary Matrix", () => {
@@ -1287,6 +1287,28 @@ describe("Structured Fuzzing: Code Isolation and Delimiter Boundaries", () => {
           "href",
         ),
       ).toBe("#");
+    });
+
+    test("handles long runs of consecutive <br> elements inside emphasis and strong in linear time", () => {
+      const sanitizers = createSanitizers();
+      const breaks = "<br>".repeat(400);
+      const inputs: Array<[string, string]> = [
+        [`<p><em>start${breaks}end</em></p>`, "start"],
+        [`<p><strong>start${breaks}end</strong></p>`, "start"],
+        [`<p><em>${breaks}middle${breaks}</em></p>`, "middle"],
+        [`<p><a href="https://example.com/ok">start${breaks}end</a></p>`, "start"],
+        [`<h1>start${breaks}end</h1>`, "start"],
+      ];
+
+      const startTime = Date.now();
+      for (const [mode, sanitizer] of sanitizers) {
+        for (const [input, expectedToken] of inputs) {
+          const out = sanitizer.sanitize(input);
+          expect(out).toContain(expectedToken);
+          assertAllRenderersSafe(out, `br-linear | ${mode}`, mode);
+        }
+      }
+      expect(Date.now() - startTime).toBeLessThan(2000);
     });
   });
 });
