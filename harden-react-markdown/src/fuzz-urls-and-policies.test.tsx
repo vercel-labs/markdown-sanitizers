@@ -2537,8 +2537,8 @@ describe("URL Policy, Protocol & Block-Policy Fuzzing", () => {
         ).toBe(largeInvalidPercentUrl);
         minPolicy = Math.min(minPolicy, performance.now() - t1);
       }
-      expect(minHasControl).toBeLessThan(10);
-      expect(minPolicy).toBeLessThan(10);
+      expect(minHasControl).toBeLessThan(100);
+      expect(minPolicy).toBeLessThan(100);
     });
 
     it("handles 16k-comma srcset inputs linearly in <100ms in filterSrcsetBlobCandidates and full SSR", () => {

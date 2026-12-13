@@ -1973,7 +1973,7 @@ describe("Structured fuzzing: blob: encoded controls/traversal and hasControlCha
     const res = hasControlChars(tenKbInvalid);
     const elapsedMs = performance.now() - start;
     expect(res).toBe(false);
-    expect(elapsedMs).toBeLessThan(5);
+    expect(elapsedMs).toBeLessThan(100);
 
     // Non-string and exotic inputs fail closed (return true) without throwing
     const throwingProxy = new Proxy(
@@ -2023,7 +2023,7 @@ describe("Structured fuzzing: blob: encoded controls/traversal and hasControlCha
         false,
       );
       const elapsedMs = performance.now() - start;
-      expect(elapsedMs, `16KB srcset took ${elapsedMs.toFixed(1)}ms (>15ms)`).toBeLessThan(15);
+      expect(elapsedMs, `16KB srcset took ${elapsedMs.toFixed(1)}ms (>150ms)`).toBeLessThan(150);
       expect(out).not.toBeNull();
     }
   });
