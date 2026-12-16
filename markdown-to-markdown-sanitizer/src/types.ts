@@ -39,4 +39,13 @@ export interface SanitizeOptions {
    * Default is false.
    */
   sanitizeForCommonmark?: boolean;
+  /**
+   * Optional allow-list of fenced code block language identifiers (case-insensitive).
+   * When omitted, standard programming and markup languages are preserved while
+   * languages commonly rendered as executable diagrams or embeds by Git platforms
+   * (such as `mermaid`, `plantuml`, `geojson`, `topojson`, `stl`, `math`, and
+   * Kroki diagram formats) are stripped to plain code blocks.
+   * Pass `["*"]` to preserve all sanitized language identifiers, or `[]` to strip all.
+   */
+  allowedCodeBlockLanguages?: string[];
 }

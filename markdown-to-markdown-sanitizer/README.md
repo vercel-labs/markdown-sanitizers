@@ -157,6 +157,16 @@ interface SanitizeOptions {
    * Default is false.
    */
   sanitizeForCommonmark?: boolean;
+
+  /**
+   * Optional allow-list of fenced code block language identifiers (case-insensitive).
+   * When omitted, standard programming/markup languages are preserved while
+   * languages rendered as diagrams, maps, 3D models, or math by Git platforms
+   * (e.g. `mermaid`, `plantuml`, `geojson`, `topojson`, `stl`, `math`, Kroki formats)
+   * are stripped to plain code blocks.
+   * Pass `["*"]` to preserve all sanitized language identifiers, or `[]` to strip all.
+   */
+  allowedCodeBlockLanguages?: string[];
 }
 ```
 
@@ -206,11 +216,38 @@ The sanitizer uses DOMPurify with GitHub-compatible allow-lists for HTML element
 ### Security Features
 
 - **URL Validation**: All URLs in `href` and `src` are validated against allow-lists
+- **Code Block Language Filtering**: Strips diagram, map, 3D, and math fence languages that Git platforms execute by default (`mermaid`, `plantuml`, `geojson`, `topojson`, `stl`, `math`, Kroki formats, etc.) so they render as plain code blocks unless explicitly allowed via `allowedCodeBlockLanguages`
 - **ID Prefixing**: User-generated `id` and `name` attributes are prefixed with `user-content-`
 - **Entity Encoding**: Dangerous characters are encoded as HTML entities
 - **XSS Prevention**: Scripts, event handlers, and dangerous elements are removed
 
 ## Advanced Usage
+
+### Code Block Language Filtering
+
+By default, standard programming and markup languages (such as `typescript`, `python`, `json`, `html`, `markdown`, `bash`) are preserved on fenced code blocks, while language tags that common Git platforms execute as diagrams, maps, 3D models, or math widgets (`DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES`, including `mermaid`, `plantuml`, `geojson`, `topojson`, `stl`, `math`, `katex`, `latex`, `tex`, `svg`, and Kroki diagram languages) are stripped so the block renders as inert plain code.
+
+Use `allowedCodeBlockLanguages` to customize this behavior:
+
+```typescript
+// Allow only specific languages (case-insensitive)
+const strictOptions = {
+  defaultOrigin: "https://example.com",
+  allowedCodeBlockLanguages: ["typescript", "json", "bash"],
+};
+
+// Strip all code block language tags
+const noLanguagesOptions = {
+  defaultOrigin: "https://example.com",
+  allowedCodeBlockLanguages: [],
+};
+
+// Preserve all sanitized language tags (e.g. if your target renderer sandboxes diagrams)
+const allowAllOptions = {
+  defaultOrigin: "https://example.com",
+  allowedCodeBlockLanguages: ["*"],
+};
+```
 
 ### URL Prefix Configuration
 

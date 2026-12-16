@@ -10,7 +10,12 @@ import {
   separateAdjacentCodeNodes,
   unwrapRedundantWrappers,
 } from "./dom-helpers.js";
-import { toWellFormedString } from "./markdown-formatting.js";
+import {
+  CodeBlockLanguagePolicy,
+  compileCodeBlockLanguagePolicy,
+  sanitizeCodeBlockLanguage,
+  toWellFormedString,
+} from "./markdown-formatting.js";
 
 export type { DomLikeNode } from "./dom-helpers.js";
 export {
@@ -111,8 +116,12 @@ export const ALLOWED_ATTR = [
 
 export class HtmlSanitizer {
   private urlNormalizer: UrlNormalizer | null;
+  private codeBlockLanguagePolicy: CodeBlockLanguagePolicy;
 
-  constructor(urlNormalizer: UrlNormalizer) {
+  constructor(
+    urlNormalizer: UrlNormalizer,
+    allowedCodeBlockLanguages?: readonly string[],
+  ) {
     try {
       this.urlNormalizer =
         urlNormalizer && typeof urlNormalizer.sanitizeUrl === "function"
@@ -121,6 +130,9 @@ export class HtmlSanitizer {
     } catch {
       this.urlNormalizer = null;
     }
+    this.codeBlockLanguagePolicy = compileCodeBlockLanguagePolicy(
+      allowedCodeBlockLanguages,
+    );
   }
 
   private safeSanitizeUrl(url: string, type: "href" | "src"): string {
@@ -209,7 +221,10 @@ export class HtmlSanitizer {
           const className = node.getAttribute("class") || "";
           const rawLang =
             className.match(/(?:^|\s)language-(\S+)/)?.[1] ?? "";
-          const safeLang = rawLang.replace(/[^a-zA-Z0-9_+#.-]/g, "");
+          const safeLang = sanitizeCodeBlockLanguage(
+            rawLang,
+            this.codeBlockLanguagePolicy,
+          );
           if (safeLang) {
             node.setAttribute("class", `language-${safeLang}`);
           } else {

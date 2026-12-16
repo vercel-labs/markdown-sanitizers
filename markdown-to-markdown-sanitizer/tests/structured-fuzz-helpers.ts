@@ -5,7 +5,10 @@ import { marked } from "marked";
 import MarkdownIt from "markdown-it";
 import { Converter as ShowdownConverter } from "showdown";
 import { Parser as CommonMarkParser, HtmlRenderer } from "commonmark";
-import { MarkdownSanitizer } from "../src/index";
+import {
+  DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES,
+  MarkdownSanitizer,
+} from "../src/index";
 
 export const BASE_FUZZ_SEED = (() => {
   const raw = process.env.FUZZ_SEED;
@@ -206,6 +209,21 @@ export function assertSafeRenderedHtml(
         throw new Error(
           `Untrusted image src=${JSON.stringify(src)} in ${context}\nhtml=${JSON.stringify(html)}`,
         );
+      }
+    }
+
+    if (tag === "CODE") {
+      const cls = el.getAttribute("class") ?? "";
+      for (const token of cls.split(/\s+/)) {
+        if (!token) continue;
+        const lang = token
+          .replace(/^(?:language|lang)-/i, "")
+          .toLowerCase();
+        if (DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES.includes(lang)) {
+          throw new Error(
+            `Blocked executable code-block language "${token}" in ${context}\nhtml=${JSON.stringify(html)}`,
+          );
+        }
       }
     }
   }
