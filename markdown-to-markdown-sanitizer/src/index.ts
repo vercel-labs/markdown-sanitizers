@@ -20,9 +20,11 @@ import {
   tableHasHeadingRow,
 } from "./dom-helpers.js";
 import {
+  CodeBlockLanguagePolicy,
   collapseBlankLines,
   collapseLineSeparatorsToSpace,
   commonmarkEscape,
+  compileCodeBlockLanguagePolicy,
   enforceInlineCodeBoundaries,
   formatFencedCodeBlock,
   formatInlineCode,
@@ -35,6 +37,7 @@ import {
   LINE_SEPARATOR_RE,
   MARKDOWN_SYNTAX_CHAR_RE,
   pickInlineCodeMarkers,
+  sanitizeCodeBlockLanguage,
   toWellFormedString,
   trimInlineDelimiterEdges,
   wrapInlineDelimiterSafely,
@@ -43,7 +46,10 @@ import { SanitizeOptions } from "./types.js";
 
 // Re-export types and escaping helper for convenience
 export type { SanitizeOptions, HtmlSanitizeOptions } from "./types.js";
-export { commonmarkEscape } from "./markdown-formatting.js";
+export {
+  commonmarkEscape,
+  DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES,
+} from "./markdown-formatting.js";
 
 const STRIKETHROUGH_TAGS = new Set(["DEL", "S", "STRIKE"]);
 const PRE_TAGS = new Set(["PRE"]);
@@ -190,6 +196,7 @@ function breakCommonmarkAutolinkLiterals(
 
 export class MarkdownSanitizer {
   private options: SanitizeOptions;
+  private codeBlockLanguagePolicy: CodeBlockLanguagePolicy;
   private markdownToHtmlProcessor: ReturnType<typeof unified>;
   private htmlToMarkdownProcessor: TurndownService;
   private urlNormalizer: UrlNormalizer;
@@ -201,6 +208,9 @@ export class MarkdownSanitizer {
 
   constructor(options: SanitizeOptions) {
     this.options = snapshotSanitizeOptions(options);
+    this.codeBlockLanguagePolicy = compileCodeBlockLanguagePolicy(
+      this.options.allowedCodeBlockLanguages,
+    );
 
     // Create unified processor for markdown to HTML with raw HTML support
     this.markdownToHtmlProcessor = unified()
@@ -550,7 +560,10 @@ export class MarkdownSanitizer {
           const className = domNode.firstChild.getAttribute?.("class") ?? "";
           const rawLanguage =
             className.match(/(?:^|\s)language-(\S+)/)?.[1] ?? "";
-          language = rawLanguage.replace(/[^a-zA-Z0-9_+#.-]/g, "");
+          language = sanitizeCodeBlockLanguage(
+            rawLanguage,
+            this.codeBlockLanguagePolicy,
+          );
         }
 
         return formatFencedCodeBlock(code, language, options.fence ?? "```");
@@ -568,7 +581,10 @@ export class MarkdownSanitizer {
     });
 
     // Initialize HTML sanitizer
-    this.htmlSanitizer = new HtmlSanitizer(this.urlNormalizer);
+    this.htmlSanitizer = new HtmlSanitizer(
+      this.urlNormalizer,
+      this.options.allowedCodeBlockLanguages,
+    );
   }
 
   sanitize(markdown: string): string {

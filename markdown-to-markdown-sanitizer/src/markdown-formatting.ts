@@ -579,3 +579,177 @@ export function toWellFormedString(str: string): string {
   }
   return out + str.slice(segmentStart);
 }
+
+/**
+ * Fenced code block language identifiers commonly executed or rendered as
+ * diagrams, maps, 3D models, or math widgets by Git platforms (GitHub, GitLab,
+ * Gitea/Forgejo, Azure DevOps, and GitLab's PlantUML/Kroki integrations).
+ */
+export const DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES: readonly string[] =
+  Object.freeze([
+    // GitHub built-in rendered blocks
+    "mermaid",
+    "mermaidjs",
+    "mmd",
+    "geojson",
+    "topojson",
+    "stl",
+    "math",
+    // GitLab built-in & default-enabled diagram/math renderers
+    "plantuml",
+    "puml",
+    "c4plantuml",
+    "katex",
+    "latex",
+    "tex",
+    // GitLab Kroki & common diagram/embed renderers
+    "kroki",
+    "graphviz",
+    "dot",
+    "d2",
+    "vega",
+    "vegalite",
+    "vega-lite",
+    "bytefield",
+    "dbml",
+    "ditaa",
+    "erd",
+    "nomnoml",
+    "structurizr",
+    "svgbob",
+    "umlet",
+    "wavedrom",
+    "blockdiag",
+    "seqdiag",
+    "actdiag",
+    "nwdiag",
+    "packetdiag",
+    "rackdiag",
+    "bpmn",
+    "excalidraw",
+    "pikchr",
+    "symbolator",
+    "tikz",
+    "wireviz",
+    "diagramsnet",
+    "svg",
+  ]);
+
+const DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGE_SET = new Set(
+  DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGES,
+);
+const SAFE_CODE_LANG_CHAR_RE = /[^a-zA-Z0-9_+#.-]/g;
+const SAFE_CODE_LANG_TOKEN_RE = /[a-zA-Z0-9_+#.-]+/;
+const COLLAPSE_LANG_PUNCT_RE = /[._+#-]+/g;
+
+export type CodeBlockLanguagePolicy =
+  | "default"
+  | "all"
+  | ReadonlySet<string>;
+
+function isLangPunctCode(code: number): boolean {
+  // . (46), _ (95), + (43), # (35), - (45)
+  return (
+    code === 46 || code === 95 || code === 43 || code === 35 || code === 45
+  );
+}
+
+function trimEdgeLangPunct(str: string): string {
+  let start = 0;
+  let end = str.length;
+  while (start < end && isLangPunctCode(str.charCodeAt(start))) {
+    start++;
+  }
+  while (end > start && isLangPunctCode(str.charCodeAt(end - 1))) {
+    end--;
+  }
+  return str.slice(start, end);
+}
+
+function isDefaultBlockedCodeBlockLanguage(candidate: string): boolean {
+  const lower = candidate.toLowerCase();
+  if (!lower) return false;
+  if (DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGE_SET.has(lower)) return true;
+
+  const trimmed = trimEdgeLangPunct(lower);
+  if (!trimmed) return false;
+  if (DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGE_SET.has(trimmed)) return true;
+
+  const collapsed = trimmed.replace(COLLAPSE_LANG_PUNCT_RE, "");
+  if (collapsed && DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGE_SET.has(collapsed)) {
+    return true;
+  }
+
+  // Check the delimiter-separated leading token (e.g. "mermaid-dark",
+  // "kroki-d2", "plantuml.puml") without matching unrelated words such as
+  // "text", "dotnet", or "mathematica".
+  for (let i = 0; i < trimmed.length; i++) {
+    if (isLangPunctCode(trimmed.charCodeAt(i))) {
+      const baseToken = trimmed.slice(0, i);
+      if (baseToken && DEFAULT_BLOCKED_CODE_BLOCK_LANGUAGE_SET.has(baseToken)) {
+        return true;
+      }
+      break;
+    }
+  }
+  return false;
+}
+
+export function compileCodeBlockLanguagePolicy(
+  allowedCodeBlockLanguages?: readonly string[],
+): CodeBlockLanguagePolicy {
+  if (allowedCodeBlockLanguages === undefined) {
+    return "default";
+  }
+  const allowed = new Set<string>();
+  for (let i = 0; i < allowedCodeBlockLanguages.length; i++) {
+    const entry = allowedCodeBlockLanguages[i];
+    if (typeof entry !== "string") continue;
+    const trimmedEntry = entry.trim();
+    if (trimmedEntry === "*") {
+      return "all";
+    }
+    const normalized = trimmedEntry
+      .replace(SAFE_CODE_LANG_CHAR_RE, "")
+      .toLowerCase();
+    if (normalized) {
+      allowed.add(normalized);
+    }
+  }
+  return allowed;
+}
+
+export function sanitizeCodeBlockLanguage(
+  rawLanguage: string,
+  policy: CodeBlockLanguagePolicy = "default",
+): string {
+  if (typeof rawLanguage !== "string" || !rawLanguage) {
+    return "";
+  }
+  const sanitized = rawLanguage.replace(SAFE_CODE_LANG_CHAR_RE, "");
+  if (!sanitized) {
+    return "";
+  }
+
+  if (policy === "all") {
+    return sanitized;
+  }
+
+  if (policy !== "default") {
+    return policy.has(sanitized.toLowerCase()) ? sanitized : "";
+  }
+
+  if (isDefaultBlockedCodeBlockLanguage(sanitized)) {
+    return "";
+  }
+  const firstTokenMatch = rawLanguage.match(SAFE_CODE_LANG_TOKEN_RE);
+  if (
+    firstTokenMatch &&
+    firstTokenMatch[0] !== sanitized &&
+    isDefaultBlockedCodeBlockLanguage(firstTokenMatch[0])
+  ) {
+    return "";
+  }
+
+  return sanitized;
+}

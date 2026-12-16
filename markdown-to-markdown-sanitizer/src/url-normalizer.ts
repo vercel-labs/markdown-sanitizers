@@ -192,6 +192,10 @@ export function snapshotSanitizeOptions(options: unknown): SanitizeOptions {
   const rawUrlMaxLength = readOptionProp(src, "urlMaxLength");
   const rawMaxMarkdownLength = readOptionProp(src, "maxMarkdownLength");
   const rawSanitizeForCommonmark = readOptionProp(src, "sanitizeForCommonmark");
+  const rawAllowedCodeBlockLanguages = readOptionProp(
+    src,
+    "allowedCodeBlockLanguages",
+  );
 
   return {
     defaultOrigin: typeof rawDefaultOrigin === "string" ? rawDefaultOrigin : "",
@@ -212,6 +216,10 @@ export function snapshotSanitizeOptions(options: unknown): SanitizeOptions {
         ? rawMaxMarkdownLength
         : undefined,
     sanitizeForCommonmark: Boolean(rawSanitizeForCommonmark),
+    allowedCodeBlockLanguages:
+      rawAllowedCodeBlockLanguages === undefined
+        ? undefined
+        : snapshotStringArrayOption(rawAllowedCodeBlockLanguages),
   };
 }
 
