@@ -837,9 +837,11 @@ export function transformUrl(
   // always reconstruct the output from the parsed URL to ensure that
   // the output is always a valid URL.
   const inputWasRelative = isPathRelativeUrl(trimmed);
+  // "*" is not a URL prefix; the wildcard check below handles it
   if (
-    allowedPrefixes.some((prefix) =>
-      matchesAllowedPrefix(parsedUrl, prefix, defaultOrigin),
+    allowedPrefixes.some(
+      (prefix) =>
+        prefix !== "*" && matchesAllowedPrefix(parsedUrl, prefix, defaultOrigin),
     )
   ) {
     if (inputWasRelative) {

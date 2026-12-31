@@ -442,12 +442,82 @@ export function isAllowedColonAttribute(lowerKey: string, value: unknown): boole
   return true;
 }
 
+// Always removed: srcDoc, dangerouslySetInnerHTML, innerHTML/outerHTML,
+// invoker/popover/is, and legacy/XML base & network-sink attributes.
+// Names must be lowercase.
+const ALWAYS_REMOVED_ATTRS_LOWER = new Set([
+  "srcdoc",
+  "dangerouslysetinnerhtml",
+  "innerhtml",
+  "outerhtml",
+  "xml:base",
+  "xmlbase",
+  "manifest",
+  "dynsrc",
+  "lowsrc",
+  "classid",
+  "profile",
+  "referrerpolicy",
+  "icon",
+  "popovertarget",
+  "popovertargetaction",
+  "commandfor",
+  "command",
+  "interesttarget",
+  "interestfor",
+  "is",
+  "ev:event",
+  "evevent",
+  "formtarget",
+  "autofocus",
+  "popover",
+  "form",
+  "for",
+  "htmlfor",
+  "download",
+  "usemap",
+  "list",
+  "slot",
+  "accesskey",
+  "headers",
+  "allow",
+  "csp",
+  "allowfullscreen",
+  "browsingtopics",
+  "adauctionheaders",
+  "anchor",
+  "contenteditable",
+  "shadowroot",
+  "shadowrootmode",
+  "shadowrootclonable",
+  "shadowrootdelegatesfocus",
+  "shadowrootserializable",
+  "shadowrootcustomelementregistry",
+]);
+
+function withLowerNames<
+  T extends { canonical: string; aliases?: readonly string[] },
+>(spec: T): T & { lowerNames: string[] } {
+  const names = [spec.canonical, ...(spec.aliases ?? [])];
+  return { ...spec, lowerNames: names.map((name) => asciiToLowerCase(name)) };
+}
+
+const SVG_PRESENTATION_SPECS = SVG_PRESENTATION_URL_ATTRS.map((spec) =>
+  withLowerNames(spec),
+);
+const GENERIC_URL_SPECS = GENERIC_URL_ATTR_SPECS.map((spec) =>
+  withLowerNames(spec),
+);
+
 export function sanitizeSecondaryAttributes(
   props: Record<string, unknown>,
   tagLower: string,
   skipAttrs: Set<string>,
   config: HardenConfig,
 ): void {
+  // Every step below only checks, rewrites or removes attributes that are present
+  if (Object.keys(props).length === 0) return;
+
   const {
     defaultOrigin,
     allowedLinkPrefixes,
@@ -467,7 +537,10 @@ export function sanitizeSecondaryAttributes(
         continue;
       }
       const lower = asciiToLowerCase(key);
-      if (FORBIDDEN_PROTO_ATTRS_LOWER.has(lower)) {
+      if (
+        FORBIDDEN_PROTO_ATTRS_LOWER.has(lower) ||
+        ALWAYS_REMOVED_ATTRS_LOWER.has(lower)
+      ) {
         delete props[key];
         continue;
       }
@@ -513,85 +586,6 @@ export function sanitizeSecondaryAttributes(
     canonicalizeAttribute(props, "xml:lang", ["xmlLang"]);
     canonicalizeAttribute(props, "xml:space", ["xmlSpace"]);
   }
-
-  // Always remove srcDoc, dangerouslySetInnerHTML, innerHTML/outerHTML, invoker/popover/is, and legacy/XML base & network-sink attributes
-  deleteAttributeCaseInsensitive(props, [
-    "srcDoc",
-    "srcdoc",
-    "dangerouslySetInnerHTML",
-    "dangerouslysetinnerhtml",
-    "innerHTML",
-    "innerhtml",
-    "outerHTML",
-    "outerhtml",
-    "xml:base",
-    "xmlBase",
-    "xmlbase",
-    "manifest",
-    "dynsrc",
-    "lowsrc",
-    "classid",
-    "classId",
-    "profile",
-    "referrerpolicy",
-    "referrerPolicy",
-    "icon",
-    "popovertarget",
-    "popoverTarget",
-    "popovertargetaction",
-    "popoverTargetAction",
-    "commandfor",
-    "commandFor",
-    "command",
-    "interesttarget",
-    "interestTarget",
-    "interestfor",
-    "interestFor",
-    "is",
-    "ev:event",
-    "evEvent",
-    "evevent",
-    "formtarget",
-    "formTarget",
-    "autofocus",
-    "autoFocus",
-    "popover",
-    "form",
-    "for",
-    "htmlFor",
-    "htmlfor",
-    "download",
-    "usemap",
-    "useMap",
-    "list",
-    "slot",
-    "accesskey",
-    "accessKey",
-    "headers",
-    "allow",
-    "csp",
-    "allowfullscreen",
-    "allowFullScreen",
-    "browsingtopics",
-    "browsingTopics",
-    "adauctionheaders",
-    "adAuctionHeaders",
-    "anchor",
-    "contenteditable",
-    "contentEditable",
-    "shadowroot",
-    "shadowRoot",
-    "shadowrootmode",
-    "shadowRootMode",
-    "shadowrootclonable",
-    "shadowRootClonable",
-    "shadowrootdelegatesfocus",
-    "shadowRootDelegatesFocus",
-    "shadowrootserializable",
-    "shadowRootSerializable",
-    "shadowrootcustomelementregistry",
-    "shadowRootCustomElementRegistry",
-  ]);
 
   // Sanitize archive attribute (space/comma-separated subresource URLs)
   if (!skipAttrs.has("archive")) {
@@ -802,8 +796,15 @@ export function sanitizeSecondaryAttributes(
     }
   }
 
+  // Lets the loops below skip specs that match no attribute. They never add an
+  // attribute that a later spec matches, so a name missing here stays missing.
+  const presentNames = new Set(
+    Object.keys(props).map((key) => asciiToLowerCase(key)),
+  );
+
   // Sanitize SVG presentation attributes that accept CSS url(...)
-  for (const spec of SVG_PRESENTATION_URL_ATTRS) {
+  for (const spec of SVG_PRESENTATION_SPECS) {
+    if (!spec.lowerNames.some((name) => presentNames.has(name))) continue;
     if (skipAttrs.has(asciiToLowerCase(spec.canonical))) continue;
     const attr = canonicalizeAttribute(props, spec.canonical, spec.aliases);
     if (!attr.present) continue;
@@ -826,7 +827,8 @@ export function sanitizeSecondaryAttributes(
   }
 
   // Sanitize all remaining URL-bearing attributes
-  for (const spec of GENERIC_URL_ATTR_SPECS) {
+  for (const spec of GENERIC_URL_SPECS) {
+    if (!spec.lowerNames.some((name) => presentNames.has(name))) continue;
     const lower = asciiToLowerCase(spec.canonical);
     if (skipAttrs.has(lower)) continue;
 
