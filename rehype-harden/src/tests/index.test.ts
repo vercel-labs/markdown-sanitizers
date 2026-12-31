@@ -5,6 +5,10 @@ import remarkRehype from "remark-rehype";
 import rehypeStringify from "rehype-stringify";
 import type { Root as HastRoot, Element, Text } from "hast";
 import { harden } from "../index.js";
+import {
+  GENERIC_URL_ATTR_SPECS,
+  SVG_PRESENTATION_URL_ATTRS,
+} from "../elements.js";
 
 // Helper function to process markdown through our plugin
 async function processMarkdown(
@@ -906,6 +910,20 @@ describe("URL prefix validation behavior", () => {
   });
 });
 
+describe("Attribute specs", () => {
+  it("never share a name, so sanitizing one cannot add another", () => {
+    const names = [
+      ...SVG_PRESENTATION_URL_ATTRS,
+      ...GENERIC_URL_ATTR_SPECS,
+    ].flatMap((spec) => [
+      ...new Set(
+        [spec.canonical, ...(spec.aliases ?? [])].map((n) => n.toLowerCase()),
+      ),
+    ]);
+    expect(new Set(names).size).toBe(names.length);
+  });
+});
+
 describe("Wildcard prefix support", () => {
   it.each([
     {
@@ -956,6 +974,30 @@ describe("Wildcard prefix support", () => {
       expect(img).not.toBeNull();
       expect(img!.properties.src).toBe(url);
       expect(img!.properties.alt).toBe("Test Image");
+    },
+  );
+
+  it.each([
+    ["*", "https://example.com/*/a", "https://example.com/*/a"],
+    ["*", "https://user:pass@example.com/*/a", undefined],
+    ["*", "https://other.com/a", "https://other.com/a"],
+    // Only the exact string "*" is the wildcard; " * " is a path relative to defaultOrigin
+    [" * ", "https://example.com/*/a", "https://example.com/*/a"],
+    [" * ", "https://other.com/a", undefined],
+  ])(
+    "does not mix up the wildcard %j with a URL prefix (%s)",
+    (prefix, href, expected) => {
+      const tree: HastRoot = {
+        type: "root",
+        children: [
+          { type: "element", tagName: "a", properties: { href }, children: [] },
+        ],
+      };
+      harden({
+        defaultOrigin: "https://example.com",
+        allowedLinkPrefixes: [prefix],
+      })(tree);
+      expect(findElement(tree, "a")?.properties.href).toBe(expected);
     },
   );
 
